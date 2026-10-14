@@ -24,6 +24,8 @@ test('the response guidance appears in the assembled prompt and disappears on un
     assert.match(active, /部分完成或失败时/)
     assert.match(active, /用户明确要求详细教学、完整报告/)
     assert.match(active, /删去重复结论、无关知识/)
+    assert.match(active, /不要以“要不要我……？”“你觉得呢？”之类的反问结尾/)
+    assert.match(active, /也不要追加“需要的话我可以……”之类的继续邀约/)
 
     await fiber.dispose()
     assert.equal(renderPrompt(await root.systemPrompt.assemble()), before)
