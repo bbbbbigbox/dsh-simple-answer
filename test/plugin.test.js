@@ -3,6 +3,9 @@ import test from 'node:test'
 
 import { Context } from '@deepseek-ai/cordis'
 import SystemPrompt, { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
+import Tools from '@deepseek-ai/dsh-tools'
+import Sessions from '@deepseek-ai/dsh-session'
+import Projections from '@deepseek-ai/dsh-session-projection'
 
 import * as plugin from '../index.js'
 
@@ -11,6 +14,9 @@ test('the response guidance appears in the assembled prompt and disappears on un
 
   try {
     await root.plugin(SystemPrompt, {})
+    await root.plugin(Sessions)
+    await root.plugin(Projections)
+    await root.plugin(Tools)
     const before = renderPrompt(await root.systemPrompt.assemble())
 
     const fiber = await root.plugin(plugin)

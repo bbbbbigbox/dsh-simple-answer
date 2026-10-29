@@ -1,5 +1,7 @@
+import { installCheckpoints } from './checkpoint.js'
+
 export const name = 'dsh-concise-replies'
-export const inject = ['systemPrompt']
+export const inject = ['systemPrompt', 'tools', 'sessionProjections']
 
 const responseGuidance = `请用中文与用户协作。面向用户的每次回复，先用一句话给出直接答案、主要发现或任务结果，再只补充理解或使用它所必需的解释。默认最终回复为 1–3 个短段或不超过 3 条要点；复杂任务可以超出，但前两句就要让用户看到结论。不要把完整推导、搜集过程和所有可想到的延伸都写出来。
 
@@ -16,4 +18,5 @@ export function apply(ctx) {
     text: responseGuidance,
     interpolate: false,
   })
+  installCheckpoints(ctx)
 }

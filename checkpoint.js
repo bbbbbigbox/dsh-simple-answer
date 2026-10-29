@@ -1,0 +1,201 @@
+import { createHash } from 'node:crypto'
+import { defineTool } from '@deepseek-ai/dsh-tools'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { z } from 'zod'
+
+const TOOL = 'substep_checkpoint'
+const KEY = 'dsh-concise-replies:checkpoints'
+const MARKER = '[SUBSTEP_CHECKPOINT]'
+const META = 'dsh-concise-replies/checkpoint/v1'
+const SOURCE = 'dsh-concise-replies'
+const textOf = content => content.filter(b => b.type === 'text').map(b => b.text).join('')
+const callSchema = z.object({ id: z.string(), name: z.string() })
+const checkpointSchema = z.object({
+  checkpoint_id: z.string(), summary: z.string(), evidence_seqs: z.array(z.number().int()),
+})
+const stateSchema = z.object({
+  turn: z.number(), boundary: z.number(),
+  last: z.object({ seq: z.number(), calls: z.array(callSchema) }).nullable(),
+  calls: z.array(callSchema.extend({ step: z.number() })),
+  results: z.array(z.object({ seq: z.number(), name: z.string(), text: z.string(), isError: z.boolean() })),
+  checkpoints: z.array(checkpointSchema),
+  pending: checkpointSchema.nullable(), failures: z.number(), stopCorrections: z.number(),
+})
+
+function initial(turn = 0, boundary = -1) {
+  return { turn, boundary, last: null, calls: [], results: [], checkpoints: [], pending: null, failures: 0, stopCorrections: 0 }
+}
+
+function isCheckpointFailure(state, name, isError) {
+  return isError && (name === TOOL || state.pending !== null ||
+    (state.last?.calls.length > 1 && state.last.calls.some(c => c.name === TOOL)))
+}
+
+// Final block order can differ from the chronology of interleaved deltas.
+// Read only public text preceding the first tool chunk; ignore reasoning.
+function publicPrefix(data) {
+  if (data.stream.length === 0) {
+    const index = data.message.content.findIndex(b => b.type === 'tool-call')
+    return textOf(index < 0 ? data.message.content : data.message.content.slice(0, index)).trimStart()
+  }
+  const texts = new Map()
+  for (const record of data.stream) {
+    if (record.type === 'tool-call-chunks') break
+    if (record.type === 'text-chunks') texts.set(record.index, (texts.get(record.index) ?? '') + record.texts.join(''))
+    if (record.type !== 'chunk') continue
+    const chunk = record.chunk
+    if ((chunk.type === 'block-start' && chunk.blockType === 'tool-call') ||
+        (chunk.type === 'block-end' && chunk.block.type === 'tool-call')) break
+    if (chunk.type === 'block-end' && chunk.block.type === 'text' && !texts.has(chunk.index)) texts.set(chunk.index, chunk.block.text)
+  }
+  return [...texts.values()].join('').trimStart()
+}
+
+function fold(state, event) {
+  const { data, seq, type } = event
+  if (type === 'turn/start') return initial(data.turn, seq)
+  if (type === 'turn/end') return initial()
+  if (type === 'user/message') {
+    if (data.source.kind === 'user') return initial(state.turn, seq)
+    if (data.source.kind === SOURCE) return { ...state, stopCorrections: state.stopCorrections + 1 }
+    return state
+  }
+  if (type === 'assistant/message') {
+    const content = data.message.content
+    const prefix = publicPrefix(data)
+    const expected = state.pending?.summary
+    const satisfied = !data.interrupted && expected && (prefix === expected || prefix.startsWith(`${expected}\n`))
+    return {
+      ...state,
+      last: { seq, calls: content.filter(b => b.type === 'tool-call').map(b => ({ id: b.id, name: b.name })) },
+      ...(satisfied ? { pending: null, failures: 0 } : {}),
+    }
+  }
+  if (type === 'tool/call') return { ...state, calls: [...state.calls, { id: data.callId, name: data.name, step: data.step }] }
+  if (type === 'tool/ptc-dispatch' && isCheckpointFailure(state, data.name, data.isError)) return { ...state, failures: state.failures + 1 }
+  if (type !== 'tool/result') return state
+  const call = state.calls.findLast(c => c.id === data.message.toolCallId && c.step === data.step)
+  if (!call) return state
+  const text = textOf(data.message.content)
+  if (isCheckpointFailure(state, call.name, data.message.isError)) return { ...state, failures: state.failures + 1 }
+  if (call.name === TOOL) {
+    if (data.message.isError || data.meta?.kind !== META) return state
+    const parsed = checkpointSchema.safeParse(data.meta)
+    if (!parsed.success) return state
+    if (state.checkpoints.some(c => c.checkpoint_id === parsed.data.checkpoint_id)) return { ...state, failures: state.failures + 1 }
+    return { ...state, pending: parsed.data, checkpoints: [...state.checkpoints, parsed.data], failures: 0 }
+  }
+  return { ...state, failures: 0, results: [...state.results, { seq, name: call.name, text, isError: !!data.message.isError }].slice(-32) }
+}
+
+function oneLine(value, field) {
+  if (typeof value !== 'string' || !value.trim() || /[\r\n\u2028\u2029]/u.test(value)) {
+    throw new Error(`${MARKER} ${field} 必须是非空的一行文字。`)
+  }
+  return value.trim()
+}
+
+function literalMarkdown(value) {
+  return value.replace(/[\\`*_\[\]<>&]/gu, character => '\\' + character)
+}
+
+function makeCheckpoint(args, state) {
+  const previous = oneLine(args.previous_result, 'previous_result')
+  const method = oneLine(args.next_method, 'next_method')
+  const purpose = oneLine(args.next_purpose, 'next_purpose')
+  if (!Array.isArray(args.evidence) || args.evidence.length === 0 || args.evidence.length > 8) {
+    throw new Error(`${MARKER} evidence 需要 1–8 条已记录的工具输出依据。`)
+  }
+  const seqs = args.evidence.map(item => {
+    const name = oneLine(item.tool_name, 'tool_name')
+    if (typeof item.excerpt !== 'string' || item.excerpt.trim().length < 4) {
+      throw new Error(`${MARKER} excerpt 至少需要 4 个非空白字符，请逐字引用工具结果。`)
+    }
+    const result = state.results.findLast(r => r.name === name && r.text.includes(item.excerpt.trim()))
+    if (!result) throw new Error(`${MARKER} 找不到 ${name} 的结果依据；请引用本轮最近 32 条工具结果中的原文，不能引用计划或检查点卡片。`)
+    return result.seq
+  })
+  const summary = [`上一小步：${literalMarkdown(previous)}`, `下一小步：${literalMarkdown(method)}`, `目的：${literalMarkdown(purpose)}`].join('\\' + '\n')
+  const evidence_seqs = [...new Set(seqs)].sort((a, b) => a - b)
+  const digest = createHash('sha256').update(JSON.stringify([state.turn, state.boundary, summary, evidence_seqs])).digest('hex').slice(0, 32)
+  return { checkpoint_id: `substep-${digest}`, summary, evidence_seqs }
+}
+
+export function installCheckpoints(ctx) {
+  ctx.sessionProjections.register({ key: KEY, stateVersion: 2, stateSchema, init: () => initial(), apply: fold })
+  const stateOf = agent => ctx.sessionProjections.stateOf(agent.session, KEY)
+  const correction = state => `${MARKER} 尚未显示阶段总结。下一条助手消息须先逐行输出以下普通文本，再调用执行工具；不要再次登记检查点：\n${state.pending.summary}`
+
+  ctx.systemPrompt.section({
+    name: 'dsh-concise-replies:substep-checkpoints', order: 10310, interpolate: false,
+    text: `按任务实际推进识别阶段：取得可核实的阶段结果、准备转入不同目标或方法时，先单独调用 substep_checkpoint 登记转段。普通读取、同一目标下的连续操作或重试不逐次总结；首个小步无上一小步时不造总结，任务结束直接给最终结果。不要为了检查点额外调用工具。\n检查点的 previous_result、next_method、next_purpose 各用一句；evidence 从本轮最近的工具结果逐字引用，失败必须明确未完成。它只能核对引用来源，不能替你证明任务成功。没有可引用的工具输出时，不虚构依据，直接用相同三行格式总结已确认的文字工作。\n检查点必须作为模型直接调用的唯一工具，不要与下一阶段的执行工具并列，不要嵌入 run_code。返回后，下一条普通助手消息先原样流式输出 summary 的三行「上一小步：…」「下一小步：…」「目的：…」，然后才能调用下一阶段工具；工具卡片不算总结。下一阶段只有文字时也先写总结再写内容。重复登记得到同一检查点时，不重复已经显示的总结。\n用户改变目标时重新判断边界和授权；中断或检查点失败只报告已确认的进展，不声称下一阶段已执行。缺少总结被拦截后，按提示补写再继续；不要重复调用失败工具。只总结可核实工作，不引用、输出或宣称取得未提供的原始思考流。`,
+  })
+
+  ctx.tools.register(defineTool({
+    name: TOOL,
+    description: '在取得可核实的阶段结果、准备切换目标或方法时登记检查点。各字段用原始纯文本，不加 Markdown 转义。必须单独调用，不与其他工具并列；返回后先在普通助手消息中原样输出 summary，保留转义及行尾反斜杠换行，再执行下一阶段。不是每次读文件或重试都调用。依据为已有工具输出，不是原始思考。',
+    parameters: {
+      previous_result: { type: 'string', required: true, description: '上一小步做了什么、确认了什么；未完成要明确说未完成。一行一句。' },
+      next_method: { type: 'string', required: true, description: '下一小步采用的方法，一行一句。' },
+      next_purpose: { type: 'string', required: true, description: '下一小步要达成或验证什么，一行一句。' },
+      evidence: { type: 'array', required: true, items: { type: 'object', additionalProperties: false, properties: {
+        tool_name: { type: 'string', required: true }, excerpt: { type: 'string', required: true, description: '最近工具输出中的逐字片段，至少 4 个字符。' },
+      } } },
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: false, properties: {
+        checkpoint_id: { type: 'string', required: true }, summary: { type: 'string', required: true },
+        duplicate: { type: 'boolean', required: true }, evidence_seqs: { type: 'array', items: { type: 'integer' }, required: true },
+        summary_required: { type: 'boolean', required: true },
+      } },
+      render: (_, value) => [{ type: 'text', text: value.summary_required
+        ? `检查点 ${value.checkpoint_id}${value.duplicate ? '（已登记，请勿重复调用）' : ' 已登记'}。工具卡片不算总结；下一条普通助手消息先原样输出（保留行尾反斜杠换行及文字转义，以便三项分行显示）：\n${value.summary}\n输出后再执行下一小步；若用户改变目标则重新判断。`
+        : `检查点 ${value.checkpoint_id} 已登记且总结已显示，无须重复总结或再次登记。按当前任务继续，结束时直接给最终结果。` }],
+      presentationMeta: (_, value) => ({ kind: META, checkpoint_id: value.checkpoint_id, summary: value.summary, evidence_seqs: value.evidence_seqs }),
+    },
+    async execute(args, exec) {
+      if (!exec.agent) throw new Error(`${MARKER} 检查点需要当前 Agent 的会话记录。`)
+      const state = stateOf(exec.agent)
+      const checkpoint = makeCheckpoint(args, state)
+      if (state.pending && state.pending.checkpoint_id !== checkpoint.checkpoint_id) throw new Error(correction(state))
+      const duplicate = state.checkpoints.some(c => c.checkpoint_id === checkpoint.checkpoint_id)
+      return { ...checkpoint, duplicate, summary_required: !duplicate || state.pending?.checkpoint_id === checkpoint.checkpoint_id }
+    },
+  }))
+
+  ctx.tools.guard(exec => {
+    if (!exec.agent) return
+    const state = stateOf(exec.agent)
+    let reason
+    if (exec.name === TOOL && exec.parent) reason = `${MARKER} 检查点必须作为模型直接调用的独立工具，不能嵌入 run_code 或其他工具。`
+    else if (state.last?.calls.some(c => c.name === TOOL) && state.last.calls.length !== 1) {
+      reason = `${MARKER} 检查点不能与任何其他工具在同一条助手消息中并列；本批执行已拦截。请下一条仅调用 ${TOOL}。`
+    } else if (exec.name === TOOL && !state.last?.calls.some(c => c.id === exec.callId && c.name === TOOL)) {
+      reason = `${MARKER} 检查点必须有对应的独立助手工具调用。`
+    } else if (state.pending && exec.name !== TOOL) reason = correction(state)
+    return reason
+  })
+
+  ctx.on('tools/result', (exec, result) => {
+    if (!exec.agent) return
+    const state = stateOf(exec.agent)
+    const duplicate = exec.name === TOOL && !result.isError && result.value.duplicate
+    if ((isCheckpointFailure(state, exec.name, result.isError) || duplicate) && state.failures >= 2) {
+      exec.agent.cancel({ kind: 'hook', reason: `${MARKER} 连续三次检查点调用、重复登记或顺序校验未推进任务，已停止本轮。` })
+    }
+  })
+
+  ctx.on('agent/turn-stopping', ({ agent, signal }) => {
+    if (signal.aborted) return
+    const state = stateOf(agent)
+    if (!state.pending) return
+    if (state.stopCorrections > 0) {
+      agent.cancel({ kind: 'hook', reason: `${MARKER} 纠正后仍未输出阶段总结，已停止本轮；下一阶段未执行。` })
+      return
+    }
+    agent.steer(createUserMessage({
+      content: [{ type: 'text', text: correction(state) }],
+      source: { kind: SOURCE, form: 'notice', summary: '请先输出阶段总结，再继续或如实说明任务已结束。' },
+    }))
+  })
+}

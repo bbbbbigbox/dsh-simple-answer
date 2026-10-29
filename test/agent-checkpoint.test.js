@@ -1,0 +1,139 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import Agents from '@deepseek-ai/dsh-agent'
+import AgentLoop from '@deepseek-ai/dsh-agent-loop'
+import Llm, { LlmAdapter, createUserMessage } from '@deepseek-ai/dsh-llm'
+import { runtime, registerWork, checkpointArgs, summary } from './helpers.js'
+
+const text = value => ({ type: 'text', text: value })
+let serial = 0
+const tool = (name, args = {}) => ({ type: 'tool-call', id: `script-${++serial}`, name, arguments: JSON.stringify(args) })
+
+function* chunks(blocks) {
+  for (const [index, block] of blocks.entries()) {
+    yield { type: 'block-start', index, blockType: block.type }
+    if (block.type === 'text') yield { type: 'text-delta', index, text: block.text }
+    if (block.type === 'reasoning') yield { type: 'reasoning-delta', index, text: block.text }
+    if (block.type === 'tool-call') yield { type: 'tool-call-delta', index, id: block.id, name: block.name, argumentsDelta: block.arguments }
+    yield { type: 'block-end', index, block }
+  }
+  yield { type: 'finish', reason: { kind: blocks.some(b => b.type === 'tool-call') ? 'tool-calls' : 'stop' } }
+}
+
+async function run(t, responses, onWork = () => {}) {
+  const { ctx } = await runtime(t)
+  await ctx.plugin(Agents)
+  await ctx.plugin(Llm)
+  await ctx.plugin(AgentLoop, { agents: [], maxParallelToolCalls: 10 })
+  const events = [], order = [], requests = [], errors = []
+  ctx.on('session/event', (_, event) => { events.push(event); order.push(event.type) })
+  ctx.on('agent/error', ({ error }) => errors.push(error))
+  ctx.on('agent/assistant-stream', ({ frame }) => {
+    if (frame.type === 'chunk' && frame.chunk.type === 'text-delta') order.push(`text:${frame.chunk.text}`)
+  })
+  registerWork(ctx, async () => { order.push('body:work'); onWork(); return 'read: 42' })
+  class ScriptAdapter extends LlmAdapter {
+    async *stream(request) {
+      const response = responses[requests.length]
+      requests.push(request)
+      assert.ok(response, 'agent exceeded scripted response budget')
+      yield* typeof response === 'function' ? response() : chunks(response)
+    }
+  }
+  ctx.llm.registerAdapter(['checkpoint-test'], new ScriptAdapter())
+  const handle = await ctx.agents.create({ sessionId: `agent-test-${++serial}`, agentOptions: { provider: 'checkpoint-test', model: 'scripted' } })
+  t.after(() => handle.dispose())
+  handle.agent.followup(createUserMessage({ source: { kind: 'user' }, content: [text('读取数值，然后进入计算阶段')] }))
+  await handle.agent.whenIdle()
+  assert.deepEqual(errors, [])
+  return { events, order, requests }
+}
+
+test('real AgentLoop publishes the summary before the next tool body', async t => {
+  const { events, order } = await run(t, [
+    [tool('work')], [tool('substep_checkpoint', checkpointArgs)],
+    [text(summary), tool('work')], [text('已完成，结果为 43。')],
+  ])
+  const bodies = order.flatMap((value, index) => value === 'body:work' ? [index] : [])
+  assert.equal(bodies.length, 2)
+  assert.ok(order.indexOf(`text:${summary}`) < bodies[1])
+  const result = events.find(e => e.type === 'assistant/message' && e.data.message.content.some(b => b.type === 'text' && b.text === summary))
+  const secondWork = events.filter(e => e.type === 'tool/call' && e.data.name === 'work')[1]
+  assert.ok(result.seq < secondWork.seq)
+  assert.equal(events.at(-1).data.reason.kind, 'completed')
+})
+
+test('real scheduler blocks a parallel checkpoint batch and can recover', async t => {
+  let executed = 0
+  const { events } = await run(t, [
+    [tool('work')], [tool('work'), tool('substep_checkpoint', checkpointArgs)],
+    [tool('substep_checkpoint', checkpointArgs)], [text(summary), tool('work')], [text('完成。')],
+  ], () => executed++)
+  assert.equal(executed, 2)
+  assert.equal(events.filter(e => e.type === 'tool/result' && e.data.message.isError).length, 2)
+})
+
+test('text-only omission receives one correction and then stops', async t => {
+  const { events, requests } = await run(t, [
+    [tool('work')], [tool('substep_checkpoint', checkpointArgs)],
+    [text('跳过总结。')], [text('再次跳过。')],
+  ])
+  assert.equal(requests.length, 4)
+  assert.equal(events.filter(e => e.type === 'user/message' && e.data.source.kind === 'dsh-concise-replies').length, 1)
+  assert.equal(events.at(-1).data.reason.kind, 'aborted')
+  assert.equal(events.at(-1).data.reason.reason.kind, 'hook')
+})
+
+test('a reasoning block cannot substitute for the public summary', async t => {
+  let executed = 0
+  await run(t, [
+    [tool('work')], [tool('substep_checkpoint', checkpointArgs)],
+    [{ type: 'reasoning', text: summary }, tool('work')],
+    [text(summary), tool('work')], [text('完成。')],
+  ], () => executed++)
+  assert.equal(executed, 2)
+})
+
+test('a summary completed after tool streaming starts cannot unlock execution', async t => {
+  let executed = 0
+  const c = tool('work')
+  const { events } = await run(t, [
+    [tool('work')], [tool('substep_checkpoint', checkpointArgs)],
+    function* () {
+      yield { type: 'block-start', index: 0, blockType: 'text' }
+      yield { type: 'text-delta', index: 0, text: '上一小步：' }
+      yield { type: 'block-start', index: 1, blockType: 'tool-call' }
+      yield { type: 'tool-call-delta', index: 1, id: c.id, name: c.name, argumentsDelta: c.arguments }
+      yield { type: 'text-delta', index: 0, text: summary.slice('上一小步：'.length) }
+      yield { type: 'block-end', index: 0, block: text(summary) }
+      yield { type: 'block-end', index: 1, block: c }
+      yield { type: 'finish', reason: { kind: 'tool-calls' } }
+    },
+    [text(summary)],
+  ], () => executed++)
+  assert.equal(executed, 1)
+  assert.equal(events.filter(e => e.type === 'tool/result' && e.data.message.isError).length, 1)
+})
+
+test('reused provider call IDs across steps cannot bypass the pending gate', async t => {
+  let executed = 0
+  const first = { ...tool('work'), id: 'reused-id' }
+  const checkpoint = { ...tool('substep_checkpoint', checkpointArgs), id: 'reused-id' }
+  const { events } = await run(t, [
+    [first], [checkpoint], [tool('work')], [text(summary)],
+  ], () => executed++)
+  assert.equal(executed, 1)
+  assert.equal(events.filter(e => e.type === 'tool/result' && e.data.message.isError).length, 1)
+})
+
+test('real AgentLoop stops after three blocked attempts without executing more work', async t => {
+  let executed = 0
+  const { events, requests } = await run(t, [
+    [tool('work')], [tool('substep_checkpoint', checkpointArgs)],
+    [tool('work')], [tool('work')], [tool('work')],
+  ], () => executed++)
+  assert.equal(executed, 1)
+  assert.equal(requests.length, 5)
+  assert.equal(events.at(-1).data.reason.kind, 'aborted')
+  assert.equal(events.at(-1).data.reason.reason.kind, 'hook')
+})
