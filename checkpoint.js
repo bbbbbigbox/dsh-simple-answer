@@ -67,7 +67,7 @@ function publicPrefix(data) {
   return [...texts.values()].join('').trimStart()
 }
 
-const summaryBreak = String.raw`(?:\\[ \t]*\r?\n|[ \t]{2,}\r?\n|\r?\n[ \t]*\r?\n)`
+const summaryBreak = String.raw`(?:\\[ \t]*\r?\n|[ \t]*\r?\n(?:[ \t]*\r?\n)?)`
 const summaryPattern = new RegExp(`^上一小步[：:]([^\\r\\n]+?)${summaryBreak}下一小步[：:]([^\\r\\n]+?)${summaryBreak}目的[：:]([^\\r\\n]+)`)
 const incomplete = text => /失败|报错|中断|未能|尚未|未完成|无法|受阻/u.test(text)
 
@@ -158,11 +158,15 @@ function fold(state, event) {
     results: [...state.results, { seq, name: call.name, text, isError: !!data.message.isError }].slice(-32) }
 }
 
-function oneLine(value, field) {
+function oneLine(value, field, maxChars = Infinity) {
   if (typeof value !== 'string' || !value.trim() || /[\r\n\u2028\u2029]/u.test(value)) {
     throw new Error(`${MARKER} ${field} 必须是非空的一行文字。`)
   }
-  return value.trim()
+  const text = value.trim()
+  if ([...text].length > maxChars) {
+    throw new Error(`${MARKER} ${field} 最多 ${maxChars} 字符。请压缩成一句阶段结论；省去项目清单、逐项数值和过程细节，必要细节留到最终回答。不要向用户输出本次过长草稿。`)
+  }
+  return text
 }
 
 function literalMarkdown(value) {
@@ -170,9 +174,9 @@ function literalMarkdown(value) {
 }
 
 function makeCheckpoint(args, state) {
-  const previous = oneLine(args.previous_result, 'previous_result')
-  const method = oneLine(args.next_method, 'next_method')
-  const purpose = oneLine(args.next_purpose, 'next_purpose')
+  const previous = oneLine(args.previous_result, 'previous_result', 40)
+  const method = oneLine(args.next_method, 'next_method', 32)
+  const purpose = oneLine(args.next_purpose, 'next_purpose', 24)
   if (!Array.isArray(args.evidence) || args.evidence.length === 0 || args.evidence.length > 8) {
     throw new Error(`${MARKER} evidence 需要 1–8 条已记录的工具输出依据。`)
   }
@@ -222,16 +226,16 @@ export function installCheckpoints(ctx) {
 
   ctx.systemPrompt.section({
     name: 'dsh-concise-replies:substep-checkpoints', order: 10310, interpolate: false,
-    text: `按任务实际推进识别阶段：取得可核实的阶段结果、准备转入不同目标或方法时，先单独调用 substep_checkpoint 登记转段。普通读取、同一目标下的连续操作或重试不逐次总结；首个小步无上一小步时不造总结，任务结束直接给最终结果。不要为了检查点额外调用工具。\n检查点的 previous_result、next_method、next_purpose 各用一句；evidence 从本轮最近的工具结果逐字引用，失败必须明确未完成。它只能核对引用来源，不能替你证明任务成功。没有可引用的工具输出时，不虚构依据，直接用相同三行格式总结已确认的文字工作。\n检查点必须作为模型直接调用的唯一工具，不要与下一阶段的执行工具并列，不要嵌入 run_code。返回后，下一条普通助手消息先原样流式输出 summary 的三行「上一小步：…」「下一小步：…」「目的：…」，然后才能调用下一阶段工具；工具卡片不算总结。下一阶段只有文字时也先写总结再写内容。重复登记得到同一检查点时，不重复已经显示的总结。\n用户改变目标时重新判断边界和授权；中断或检查点失败只报告已确认的进展，不声称下一阶段已执行。缺少总结被拦截后，按提示补写再继续；不要重复调用失败工具。只总结可核实工作，不引用、输出或宣称取得未提供的原始思考流。`,
+    text: `按任务实际推进识别阶段：取得可核实的阶段结果、准备转入不同目标或方法时，先单独调用 substep_checkpoint 登记转段。普通读取、同一目标下的连续操作或重试不逐次总结；首个小步无上一小步时不造总结，任务结束直接给最终结果。整理答案、汇总结论和交付结果不算下一小步，不为这些动作登记检查点或再写三项总结。不要为了检查点额外调用工具。\n检查点三项各用一句：previous_result 最多40字符，next_method 最多32字符，next_purpose 最多24字符；三项只交代阶段结论、下一动作及目的，不罗列项目名、star数、文件名或操作经过。示例：上一小步「已核实主要竞品，少量项目仍待补查。」；下一小步「补查剩余项目的状态。」；目的「形成可靠的同类项目清单。」。evidence 从本轮最近的工具结果逐字引用，失败必须明确未完成。它只能核对引用来源，不能替你证明任务成功。没有可引用的工具输出时，不虚构依据，直接用同样简短的三行格式总结已确认的文字工作。\n检查点必须作为模型直接调用的唯一工具，不要与下一阶段的执行工具并列，不要嵌入 run_code。返回后，下一条普通助手消息先原样流式输出 summary 的三行「上一小步：…」「下一小步：…」「目的：…」，不再扩写，然后才能调用下一阶段工具；工具卡片不算总结。下一阶段确有新的文字工作时也先写总结再写内容；仅给最终答复时不登记检查点。重复登记得到同一检查点时，不重复已经显示的总结。\n用户改变目标时重新判断边界和授权；中断或检查点失败只报告已确认的进展，不声称下一阶段已执行。缺少总结被拦截后，按提示补写再继续；不要重复调用失败工具。只总结可核实工作，不引用、输出或宣称取得未提供的原始思考流。`,
   })
 
   ctx.tools.register(defineTool({
     name: TOOL,
-    description: '在取得可核实的阶段结果、准备切换目标或方法时登记检查点。各字段用原始纯文本，不加 Markdown 转义。必须单独调用，不与其他工具并列；返回后先在普通助手消息中原样输出 summary，保留转义及行尾反斜杠换行，再执行下一阶段。不是每次读文件或重试都调用。依据为已有工具输出，不是原始思考。',
+    description: '在取得可核实的阶段结果、准备切换目标或方法且仍有实质工作时登记检查点。整理最终答案不算新阶段，直接回答即可。各字段用原始纯文本，不加 Markdown 转义。必须单独调用，不与其他工具并列；返回后先在普通助手消息中原样输出 summary，保留转义及行尾反斜杠换行，再执行下一阶段。不是每次读文件或重试都调用。依据为已有工具输出，不是原始思考。',
     parameters: {
-      previous_result: { type: 'string', required: true, description: '上一小步做了什么、确认了什么；未完成要明确说未完成。一行一句。' },
-      next_method: { type: 'string', required: true, description: '下一小步采用的方法，一行一句。' },
-      next_purpose: { type: 'string', required: true, description: '下一小步要达成或验证什么，一行一句。' },
+      previous_result: { type: 'string', required: true, description: '最多40字符，一行一句阶段结论，不列项目清单或逐项数值；未完成要明确说未完成。' },
+      next_method: { type: 'string', required: true, description: '最多32字符，一行一句说明下一动作，不列操作清单。' },
+      next_purpose: { type: 'string', required: true, description: '最多24字符，一行一句说明下一动作的目的。' },
       evidence: { type: 'array', required: true, items: { type: 'object', additionalProperties: false, properties: {
         tool_name: { type: 'string', required: true }, excerpt: { type: 'string', required: true, description: '最近工具输出中的逐字片段，至少 4 个字符。' },
       } } },

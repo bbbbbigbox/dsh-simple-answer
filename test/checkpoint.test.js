@@ -65,6 +65,49 @@ test('pending checkpoint blocks work until a later ordinary assistant summary', 
   assert.equal(executed, 2)
 })
 
+test('ordinary LF and CRLF line breaks satisfy an already displayed summary', async t => {
+  const { ctx } = await runtime(t)
+  registerWork(ctx)
+  for (const newline of ['\n', '\r\n']) {
+    const f = fixture(ctx, `plain-newline-${JSON.stringify(newline)}`)
+    await f.call('work')
+    await f.call('substep_checkpoint', checkpointArgs)
+    const displayed = summary.replaceAll('\\\n', newline)
+    f.assistant([{ type: 'text', text: displayed }])
+    const duplicate = await f.call('substep_checkpoint', checkpointArgs)
+    assert.equal(duplicate.value.summary_required, false)
+    assert.equal((await f.call('work')).isError, false)
+  }
+})
+
+test('oversized fields are rejected before publishing instead of truncated', async t => {
+  const { ctx } = await runtime(t)
+  registerWork(ctx)
+  for (const [field, limit] of [['previous_result', 40], ['next_method', 32], ['next_purpose', 24]]) {
+    for (const character of ['字', '😀']) {
+      const f = fixture(ctx, `length-${field}-${character}`)
+      await f.call('work')
+      const result = await f.call('substep_checkpoint', { ...checkpointArgs, [field]: character.repeat(limit + 1) })
+      assert.equal(result.isError, true)
+      assert.match(result.content[0].text, new RegExp(`${field}.*${limit}`))
+      assert.match(result.content[0].text, /压缩/)
+      assert.equal((await f.call('work')).isError, false, 'invalid arguments must not open a pending summary gate')
+    }
+  }
+})
+
+test('field length limits count Unicode characters rather than UTF-16 units', async t => {
+  const { ctx } = await runtime(t)
+  registerWork(ctx)
+  const f = fixture(ctx)
+  await f.call('work')
+  const result = await f.call('substep_checkpoint', { ...checkpointArgs,
+    previous_result: '😀'.repeat(40), next_method: '字'.repeat(32), next_purpose: '字'.repeat(24),
+  })
+  assert.equal(result.isError, false)
+  assert.equal([...result.value.summary.replaceAll('\\\n', '\n')].length, 111)
+})
+
 test('a checkpoint batched with work blocks both calls regardless of their order', async t => {
   const { ctx } = await runtime(t)
   let executed = 0

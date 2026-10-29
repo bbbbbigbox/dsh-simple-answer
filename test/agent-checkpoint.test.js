@@ -63,6 +63,35 @@ test('real AgentLoop publishes the summary before the next tool body', async t =
   assert.equal(events.at(-1).data.reason.kind, 'completed')
 })
 
+test('a streamed soft-line summary is shown once without a correction or blocked work', async t => {
+  const displayed = summary.replaceAll('\\\n', '\n')
+  const { events } = await run(t, [
+    [tool('work')], [tool('substep_checkpoint', checkpointArgs)],
+    [text(displayed), tool('work')], [text('已完成，结果为 43。')],
+  ])
+  const publicSummaries = events.filter(e => e.type === 'assistant/message' &&
+    e.data.message.content.some(b => b.type === 'text' && b.text.startsWith('上一小步：')))
+  assert.equal(publicSummaries.length, 1)
+  assert.equal(events.filter(e => e.type === 'tool/result' && e.data.message.isError).length, 0)
+  assert.equal(events.filter(e => e.type === 'user/message' && e.data.source.kind === 'dsh-concise-replies').length, 0)
+  assert.equal(events.at(-1).data.reason.kind, 'completed')
+})
+
+test('an oversized checkpoint can be compressed before its only public summary', async t => {
+  const draft = { ...checkpointArgs, previous_result: '已读取数值42，但此处不应逐项重复原始输出和全部操作经过。'.repeat(3) }
+  const { events } = await run(t, [
+    [tool('work')], [tool('substep_checkpoint', draft)],
+    [tool('substep_checkpoint', checkpointArgs)],
+    [text(summary), tool('work')], [text('已完成，结果为 43。')],
+  ])
+  const publicText = events.filter(e => e.type === 'assistant/message').flatMap(e =>
+    e.data.message.content.filter(b => b.type === 'text').map(b => b.text))
+  assert.equal(publicText.filter(s => s.startsWith('上一小步：')).length, 1)
+  assert.ok(publicText.every(s => !s.includes(draft.previous_result)))
+  assert.equal(events.filter(e => e.type === 'tool/result' && e.data.message.isError).length, 1)
+  assert.equal(events.at(-1).data.reason.kind, 'completed')
+})
+
 test('real scheduler blocks a parallel checkpoint batch and can recover', async t => {
   let executed = 0
   const { events } = await run(t, [

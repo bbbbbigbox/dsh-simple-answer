@@ -1,6 +1,6 @@
 {
   "name": "dsh-concise-replies",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Concise replies and grounded substep checkpoints for DeepSeek Harness",
   "type": "module",
   "main": "./index.js",
