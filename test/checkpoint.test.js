@@ -224,3 +224,156 @@ test('a later allow policy cannot override the checkpoint gate', async t => {
   await f.call('substep_checkpoint', checkpointArgs)
   assert.equal((await f.call('work')).isError, true)
 })
+
+test('omitting checkpoints cannot leave more than three tool steps silent', async t => {
+  const { ctx } = await runtime(t)
+  let executed = 0
+  registerWork(ctx, async () => { executed++; return 'read: 42' })
+  const f = fixture(ctx)
+  for (let i = 0; i < 3; i++) assert.equal((await f.call('work')).isError, false)
+  assert.equal((await f.call('work')).isError, true)
+  assert.equal(executed, 3)
+  assert.equal((await f.call('substep_checkpoint', checkpointArgs)).isError, false)
+  assert.equal((await f.call('work', {}, { text: summary })).isError, false)
+  assert.equal(executed, 4)
+})
+
+test('parallel calls count as one silent tool step and one failed correction attempt', async t => {
+  const { ctx } = await runtime(t)
+  registerWork(ctx)
+  const f = fixture(ctx)
+  const siblings = [1, 2].map(n => ({ type: 'tool-call', id: `parallel-${n}`, name: 'work', arguments: '{}' }))
+  assert.equal((await f.call('work', {}, { siblings })).isError, false)
+  for (const c of siblings) assert.equal((await f.execute(c.id, 'work', {})).isError, false)
+  assert.equal((await f.call('work')).isError, false)
+  assert.equal((await f.call('work')).isError, false)
+  const blocked = [1, 2].map(n => ({ type: 'tool-call', id: `blocked-${n}`, name: 'work', arguments: '{}' }))
+  assert.equal((await f.call('work', {}, { siblings: blocked })).isError, true)
+  for (const c of blocked) assert.equal((await f.execute(c.id, 'work', {})).isError, true)
+  assert.equal(f.canceled.length, 0)
+  assert.equal((await f.call('substep_checkpoint', checkpointArgs)).isError, false)
+  assert.equal((await f.call('work', {}, { text: summary })).isError, false)
+})
+
+test('the third tool batch finishes before the fallback blocks a later step', async t => {
+  const { ctx } = await runtime(t)
+  let executed = 0
+  registerWork(ctx, async () => {
+    if (++executed === 4) throw new Error('third-batch sibling failed')
+    return 'read: 42'
+  })
+  const f = fixture(ctx)
+  await f.call('work')
+  await f.call('work')
+  const sibling = { type: 'tool-call', id: 'third-batch-sibling', name: 'work', arguments: '{}' }
+  assert.equal((await f.call('work', {}, { siblings: [sibling] })).isError, false)
+  const failed = await f.execute(sibling.id, 'work', {})
+  assert.equal(failed.isError, true)
+  assert.match(failed.content[0].text, /third-batch sibling failed/)
+  assert.equal(executed, 4)
+  const checkpoint = await f.call('substep_checkpoint', { ...checkpointArgs,
+    previous_result: '同批最后一次读取失败，尚未完成。',
+    evidence: [{ tool_name: 'work', excerpt: 'third-batch sibling failed' }],
+  })
+  assert.equal(checkpoint.isError, false)
+})
+
+test('reload retains the silent-step fallback and new user input resets it', async t => {
+  const { ctx, fiber } = await runtime(t)
+  registerWork(ctx)
+  const f = fixture(ctx)
+  for (let i = 0; i < 3; i++) await f.call('work')
+  await fiber.dispose()
+  await ctx.plugin(plugin)
+  assert.equal((await f.call('work')).isError, true)
+  f.user('改做新任务')
+  assert.equal((await f.call('work')).isError, false)
+})
+
+test('fallback does not demand a checkpoint hidden by agent tool restrictions', async t => {
+  const { ctx } = await runtime(t)
+  registerWork(ctx)
+  const f = fixture(ctx)
+  await f.agent.ctx.plugin({ inject: ['tools'], apply: scoped => {
+    scoped.tools.restrict({ deny: ['substep_checkpoint'] })
+  } })
+  for (let i = 0; i < 5; i++) assert.equal((await f.call('work')).isError, false)
+})
+
+test('short or empty result text cannot deadlock the progress fallback', async t => {
+  for (const output of ['ok', '']) {
+    const { ctx } = await runtime(t)
+    registerWork(ctx, async () => output)
+    const f = fixture(ctx, `short-${output}`)
+    for (let i = 0; i < 5; i++) assert.equal((await f.call('work')).isError, false)
+    assert.equal(f.canceled.length, 0)
+  }
+})
+
+test('ordinary failures while checkpoints are hidden do not consume correction attempts', async t => {
+  const { ctx } = await runtime(t)
+  let count = 0, restore
+  registerWork(ctx, async () => {
+    if (++count > 3) throw new Error('ordinary work failed')
+    return 'read: 42'
+  })
+  const f = fixture(ctx)
+  await f.agent.ctx.plugin({ inject: ['tools'], apply: scoped => {
+    restore = scoped.tools.restrict({ deny: ['substep_checkpoint'] })
+  } })
+  for (let i = 0; i < 6; i++) await f.call('work')
+  restore()
+  assert.equal((await f.call('work')).isError, true)
+  assert.equal(f.canceled.length, 0)
+})
+
+test('a policy allow and display rewrite cannot bypass the live correction budget', async t => {
+  const { ctx } = await runtime(t)
+  registerWork(ctx)
+  ctx.on('tools/pre-execute', async () => ({ kind: 'allow' }))
+  ctx.on('tools/post-execute', async (_, result, next) => result.isError
+    ? { kind: 'accept', content: [{ type: 'text', text: 'wrapped error' }] }
+    : next())
+  const f = fixture(ctx)
+  await f.call('work')
+  await f.call('substep_checkpoint', checkpointArgs)
+  for (let i = 0; i < 3; i++) await f.call('work')
+  assert.equal(f.canceled.length, 1)
+})
+
+test('a valid public summary resets the live failure budget before a duplicate', async t => {
+  const { ctx } = await runtime(t)
+  registerWork(ctx)
+  const f = fixture(ctx)
+  await f.call('work')
+  await f.call('substep_checkpoint', checkpointArgs)
+  await f.call('work')
+  await f.call('work')
+  f.assistant([{ type: 'text', text: summary }])
+  assert.equal((await f.call('substep_checkpoint', checkpointArgs)).isError, false)
+  assert.equal(f.canceled.length, 0)
+})
+
+test('minor punctuation and connective changes do not block a displayed summary', async t => {
+  const { ctx } = await runtime(t)
+  registerWork(ctx)
+  const f = fixture(ctx)
+  await f.call('work')
+  const args = { ...checkpointArgs, previous_result: '已确认一个 19 行 8 列的表格；遍历报错中断，尚未读到正文要求。' }
+  await f.call('substep_checkpoint', args)
+  const displayed = [
+    '上一小步：已确认一个 19 行 8 列的表格；遍历时报错而中断，因此尚未读到正文要求。',
+    '下一小步：计算 42 加 1。', '目的：核验结果是否为 43。',
+  ].join('\\' + '\n')
+  assert.equal((await f.call('work', {}, { text: displayed })).isError, false)
+})
+
+test('a paraphrase cannot replace an incomplete result with a success claim', async t => {
+  const { ctx } = await runtime(t)
+  registerWork(ctx)
+  const f = fixture(ctx)
+  await f.call('work')
+  await f.call('substep_checkpoint', { ...checkpointArgs, previous_result: '读取文件失败，尚未确认配置。' })
+  const misleading = ['上一小步：读取文件成功，已经确认配置。', '下一小步：计算 42 加 1。', '目的：核验结果是否为 43。'].join('\\' + '\n')
+  assert.equal((await f.call('work', {}, { text: misleading })).isError, true)
+})

@@ -8,6 +8,9 @@ const KEY = 'dsh-concise-replies:checkpoints'
 const MARKER = '[SUBSTEP_CHECKPOINT]'
 const META = 'dsh-concise-replies/checkpoint/v1'
 const SOURCE = 'dsh-concise-replies'
+const MAX_SILENT_STEPS = 3
+const DENIAL_CODE = 'SUBSTEP_CHECKPOINT_DENIED'
+const SUMMARY_CODE = 'SUBSTEP_SUMMARY_REQUIRED'
 const textOf = content => content.filter(b => b.type === 'text').map(b => b.text).join('')
 const callSchema = z.object({ id: z.string(), name: z.string() })
 const checkpointSchema = z.object({
@@ -15,20 +18,33 @@ const checkpointSchema = z.object({
 })
 const stateSchema = z.object({
   turn: z.number(), boundary: z.number(),
-  last: z.object({ seq: z.number(), calls: z.array(callSchema) }).nullable(),
+  last: z.object({ seq: z.number(), step: z.number(), calls: z.array(callSchema) }).nullable(),
   calls: z.array(callSchema.extend({ step: z.number() })),
   results: z.array(z.object({ seq: z.number(), name: z.string(), text: z.string(), isError: z.boolean() })),
   checkpoints: z.array(checkpointSchema),
-  pending: checkpointSchema.nullable(), failures: z.number(), stopCorrections: z.number(),
+  pending: checkpointSchema.nullable(), failures: z.number(), lastFailureStep: z.number().nullable(), stopCorrections: z.number(),
+  silentSteps: z.array(z.number()), reminderSent: z.boolean(),
+  resume: z.object({ summary: z.string(), reminded: z.boolean() }).nullable(),
+  lastSummarySeq: z.number(),
 })
 
 function initial(turn = 0, boundary = -1) {
-  return { turn, boundary, last: null, calls: [], results: [], checkpoints: [], pending: null, failures: 0, stopCorrections: 0 }
+  return { turn, boundary, last: null, calls: [], results: [], checkpoints: [], pending: null,
+    failures: 0, lastFailureStep: null, stopCorrections: 0, silentSteps: [], reminderSent: false, resume: null, lastSummarySeq: -1 }
 }
 
-function isCheckpointFailure(state, name, isError) {
-  return isError && (name === TOOL || state.pending !== null ||
-    (state.last?.calls.length > 1 && state.last.calls.some(c => c.name === TOOL)))
+const progressDue = state => !state.pending && state.silentSteps.length >= MAX_SILENT_STEPS
+const hasEvidence = state => state.results.some(result => result.text.trim().length >= 4)
+// Drain the batch which reached the cap; pause only a later model step.
+const toolsNeedProgress = state => progressDue(state) && hasEvidence(state) && !state.silentSteps.includes(state.last?.step)
+
+function failedStep(state, step) {
+  return state.lastFailureStep === step ? state : { ...state, failures: state.failures + 1, lastFailureStep: step }
+}
+
+function isCheckpointFailure(name, isError, text, error) {
+  return isError && (name === TOOL || error?.code === DENIAL_CODE || error?.code === SUMMARY_CODE ||
+    text.startsWith(`Error: ${MARKER}`) || text.startsWith(MARKER))
 }
 
 // Final block order can differ from the chronology of interleaved deltas.
@@ -51,41 +67,95 @@ function publicPrefix(data) {
   return [...texts.values()].join('').trimStart()
 }
 
+const summaryBreak = String.raw`(?:\\[ \t]*\r?\n|[ \t]{2,}\r?\n|\r?\n[ \t]*\r?\n)`
+const summaryPattern = new RegExp(`^上一小步[：:]([^\\r\\n]+?)${summaryBreak}下一小步[：:]([^\\r\\n]+?)${summaryBreak}目的[：:]([^\\r\\n]+)`)
+const incomplete = text => /失败|报错|中断|未能|尚未|未完成|无法|受阻/u.test(text)
+
+function comparable(text) {
+  return text.normalize('NFKC').toLowerCase().replace(/[\p{P}\p{S}\s]/gu, '')
+}
+
+function similarField(actual, expected) {
+  const numbers = text => [...new Set((text.match(/[+-]?\d+(?:\.\d+)?/gu) ?? []).map(n => n.replace(/^\+/u, '')))].sort().join('|')
+  if (numbers(actual) !== numbers(expected)) return false
+  const left = comparable(actual), right = comparable(expected)
+  if (left === right) return true
+  const pairs = text => {
+    const chars = [...text]
+    return new Set(chars.slice(1).map((_, index) => chars[index] + chars[index + 1]))
+  }
+  const a = pairs(left), b = pairs(right)
+  if (!a.size || !b.size) return false
+  let overlap = 0
+  for (const pair of a) if (b.has(pair)) overlap++
+  return 2 * overlap / (a.size + b.size) >= 0.5
+}
+
+// Match visible structure and close wording; punctuation/connectives need not
+// be copied byte-for-byte. This is not a semantic proof of the claimed result.
+function matchSummary(text, expected) {
+  const actual = summaryPattern.exec(text), reference = summaryPattern.exec(expected)
+  if (!actual || !reference) return
+  for (let index = 1; index <= 3; index++) {
+    // Unescaped emphasis/code markers can hide literal formula characters.
+    if (/(?<!\\)[*_`]/u.test(actual[index]) || !similarField(actual[index], reference[index])) return
+  }
+  if (incomplete(actual[1]) !== incomplete(reference[1])) return
+  return { length: actual[0].length }
+}
+
 function fold(state, event) {
   const { data, seq, type } = event
   if (type === 'turn/start') return initial(data.turn, seq)
   if (type === 'turn/end') return initial()
   if (type === 'user/message') {
     if (data.source.kind === 'user') return initial(state.turn, seq)
-    if (data.source.kind === SOURCE) return { ...state, stopCorrections: state.stopCorrections + 1 }
+    if (data.source.kind === SOURCE) {
+      if (data.source.trigger === 'progress') return { ...state, reminderSent: true }
+      if (data.source.trigger === 'resume') return state.resume
+        ? { ...state, resume: { ...state.resume, reminded: true } } : state
+      return { ...state, stopCorrections: state.stopCorrections + 1 }
+    }
     return state
   }
   if (type === 'assistant/message') {
     const content = data.message.content
     const prefix = publicPrefix(data)
     const expected = state.pending?.summary
-    const satisfied = !data.interrupted && expected && (prefix === expected || prefix.startsWith(`${expected}\n`))
+    const displayed = !data.interrupted && expected ? matchSummary(prefix, expected) : undefined
+    const satisfied = !!displayed
+    const resumedSummary = !data.interrupted && state.resume ? matchSummary(prefix, state.resume.summary) : undefined
+    const finalText = !data.interrupted && prefix && state.resume && (satisfied
+      ? prefix.slice(displayed.length).trim().length > 0
+      : !state.pending && (!resumedSummary || prefix.slice(resumedSummary.length).trim().length > 0))
     return {
       ...state,
-      last: { seq, calls: content.filter(b => b.type === 'tool-call').map(b => ({ id: b.id, name: b.name })) },
-      ...(satisfied ? { pending: null, failures: 0 } : {}),
+      last: { seq, step: data.step, calls: content.filter(b => b.type === 'tool-call').map(b => ({ id: b.id, name: b.name })) },
+      ...(satisfied ? { pending: null, failures: 0, lastFailureStep: null, silentSteps: [], reminderSent: false, lastSummarySeq: seq } : {}),
+      ...(finalText ? { resume: null } : {}),
     }
   }
   if (type === 'tool/call') return { ...state, calls: [...state.calls, { id: data.callId, name: data.name, step: data.step }] }
-  if (type === 'tool/ptc-dispatch' && isCheckpointFailure(state, data.name, data.isError)) return { ...state, failures: state.failures + 1 }
+  if (type === 'tool/ptc-dispatch' && isCheckpointFailure(data.name, data.isError, textOf(data.content), data.error)) return { ...state, failures: state.failures + 1 }
   if (type !== 'tool/result') return state
   const call = state.calls.findLast(c => c.id === data.message.toolCallId && c.step === data.step)
   if (!call) return state
   const text = textOf(data.message.content)
-  if (isCheckpointFailure(state, call.name, data.message.isError)) return { ...state, failures: state.failures + 1 }
+  if (isCheckpointFailure(call.name, data.message.isError, text, data.error)) {
+    const failed = failedStep(state, data.step)
+    const blockedWork = call.name !== TOOL && state.pending && (data.error?.code === SUMMARY_CODE || text.includes('尚未显示阶段总结'))
+    return blockedWork ? { ...failed, resume: state.resume ?? { summary: state.pending.summary, reminded: false } } : failed
+  }
   if (call.name === TOOL) {
     if (data.message.isError || data.meta?.kind !== META) return state
     const parsed = checkpointSchema.safeParse(data.meta)
     if (!parsed.success) return state
-    if (state.checkpoints.some(c => c.checkpoint_id === parsed.data.checkpoint_id)) return { ...state, failures: state.failures + 1 }
-    return { ...state, pending: parsed.data, checkpoints: [...state.checkpoints, parsed.data], failures: 0 }
+    if (state.checkpoints.some(c => c.checkpoint_id === parsed.data.checkpoint_id)) return failedStep(state, data.step)
+    return { ...state, pending: parsed.data, checkpoints: [...state.checkpoints, parsed.data], failures: 0, lastFailureStep: null }
   }
-  return { ...state, failures: 0, results: [...state.results, { seq, name: call.name, text, isError: !!data.message.isError }].slice(-32) }
+  return { ...state, failures: 0, lastFailureStep: null, resume: null,
+    silentSteps: state.silentSteps.includes(data.step) ? state.silentSteps : [...state.silentSteps, data.step].slice(-MAX_SILENT_STEPS),
+    results: [...state.results, { seq, name: call.name, text, isError: !!data.message.isError }].slice(-32) }
 }
 
 function oneLine(value, field) {
@@ -122,9 +192,33 @@ function makeCheckpoint(args, state) {
 }
 
 export function installCheckpoints(ctx) {
-  ctx.sessionProjections.register({ key: KEY, stateVersion: 2, stateSchema, init: () => initial(), apply: fold })
+  ctx.sessionProjections.register({ key: KEY, stateVersion: 4, stateSchema, init: () => initial(), apply: fold })
   const stateOf = agent => ctx.sessionProjections.stateOf(agent.session, KEY)
+  const visibility = new WeakMap()
+  const denials = new Map()
+  const liveFailures = new WeakMap()
   const correction = state => `${MARKER} 尚未显示阶段总结。下一条助手消息须先逐行输出以下普通文本，再调用执行工具；不要再次登记检查点：\n${state.pending.summary}`
+  const checkpointRequest = `${MARKER} 已连续完成 ${MAX_SILENT_STEPS} 个有结果的工具步骤，仍没有阶段进度总结。若任务已完成，直接给最终结果；若还需继续工具工作，先单独调用 substep_checkpoint，依据最近已有的工具结果登记已完成/未完成的进展，再原样输出返回的三行总结，然后才继续。不要额外执行工具来凑依据，不要再次省略检查点。`
+  const plainProgressRequest = '连续工具工作尚无进度总结，但最近结果没有足够的可引用文字。若任务已完成，直接给最终结果；若还需继续，先在普通回复中简短说明上一小步、下一小步和目的。不要编造依据或额外调用工具来凑检查点。'
+  const canCheckpoint = agent => ctx.tools.schemas(agent).some(tool => tool.name === TOOL) &&
+    (visibility.get(agent) ?? (agent.session.requestHeader()?.tools.some(tool => tool.name === TOOL) ?? true))
+
+  ctx.on('system-prompt/assemble', async (_, context, next) => {
+    const assembly = await next()
+    if (context.agent) visibility.set(context.agent, assembly.tools.some(tool => tool.name === TOOL))
+    return assembly
+  })
+
+  ctx.on('agent/pre-step', async ({ agent, signal }, next) => {
+    const decision = await next()
+    if (signal.aborted || decision.kind !== 'enter' || decision.messages.some(message => message.source.kind === 'user')) return decision
+    const state = stateOf(agent)
+    if (!progressDue(state) || state.reminderSent || !canCheckpoint(agent)) return decision
+    return { ...decision, messages: [...decision.messages, createUserMessage({
+      content: [{ type: 'text', text: hasEvidence(state) ? checkpointRequest : plainProgressRequest }],
+      source: { kind: SOURCE, form: 'notice', summary: '连续工具工作尚无阶段总结，请先补上进度再继续。', trigger: 'progress' },
+    })] }
+  })
 
   ctx.systemPrompt.section({
     name: 'dsh-concise-replies:substep-checkpoints', order: 10310, interpolate: false,
@@ -163,24 +257,50 @@ export function installCheckpoints(ctx) {
     },
   }))
 
-  ctx.tools.guard(exec => {
+  function rejection(exec) {
     if (!exec.agent) return
     const state = stateOf(exec.agent)
-    let reason
+    let reason, code = DENIAL_CODE
     if (exec.name === TOOL && exec.parent) reason = `${MARKER} 检查点必须作为模型直接调用的独立工具，不能嵌入 run_code 或其他工具。`
     else if (state.last?.calls.some(c => c.name === TOOL) && state.last.calls.length !== 1) {
       reason = `${MARKER} 检查点不能与任何其他工具在同一条助手消息中并列；本批执行已拦截。请下一条仅调用 ${TOOL}。`
     } else if (exec.name === TOOL && !state.last?.calls.some(c => c.id === exec.callId && c.name === TOOL)) {
       reason = `${MARKER} 检查点必须有对应的独立助手工具调用。`
-    } else if (state.pending && exec.name !== TOOL) reason = correction(state)
-    return reason
+    } else if (state.pending && exec.name !== TOOL) { reason = correction(state); code = SUMMARY_CODE }
+    else if (exec.name !== TOOL && toolsNeedProgress(state) && canCheckpoint(exec.agent)) reason = checkpointRequest
+    return reason ? { reason, info: { name: 'SubstepCheckpointError', code, reason } } : undefined
+  }
+
+  ctx.on('tools/pre-execute', async (exec, next) => {
+    const decision = await next()
+    if (decision.kind !== 'allow') return decision
+    const denied = rejection(exec)
+    if (!denied) return decision
+    denials.set(exec.token, denied)
+    return { kind: 'deny', ...denied }
+  })
+
+  ctx.tools.guard(exec => {
+    const denied = rejection(exec)
+    if (denied) denials.set(exec.token, denied)
+    return denied?.reason
   })
 
   ctx.on('tools/result', (exec, result) => {
+    const denied = denials.get(exec.token)
+    denials.delete(exec.token)
     if (!exec.agent) return
     const state = stateOf(exec.agent)
     const duplicate = exec.name === TOOL && !result.isError && result.value.duplicate
-    if ((isCheckpointFailure(state, exec.name, result.isError) || duplicate) && state.failures >= 2) {
+    const failure = result.isError && (exec.name === TOOL || denied)
+    if (!failure && !duplicate) { liveFailures.delete(exec.agent.session); return }
+    const saved = liveFailures.get(exec.agent.session)
+    const previous = saved?.turn === state.turn && saved.boundary === state.boundary && saved.lastSummarySeq === state.lastSummarySeq
+      ? saved : { turn: state.turn, boundary: state.boundary, failures: state.failures, step: state.lastFailureStep }
+    const newAttempt = exec.parent !== undefined || previous.step !== state.last?.step
+    const failures = previous.failures + (newAttempt ? 1 : 0)
+    liveFailures.set(exec.agent.session, { turn: state.turn, boundary: state.boundary, lastSummarySeq: state.lastSummarySeq, failures, step: state.last?.step })
+    if (failures >= 3) {
       exec.agent.cancel({ kind: 'hook', reason: `${MARKER} 连续三次检查点调用、重复登记或顺序校验未推进任务，已停止本轮。` })
     }
   })
@@ -188,7 +308,18 @@ export function installCheckpoints(ctx) {
   ctx.on('agent/turn-stopping', ({ agent, signal }) => {
     if (signal.aborted) return
     const state = stateOf(agent)
-    if (!state.pending) return
+    if (!state.pending) {
+      if (!state.resume) return
+      if (state.resume.reminded) {
+        agent.cancel({ kind: 'hook', reason: `${MARKER} 已补总结但仍未继续被拦截的原任务，已停止本轮。` })
+        return
+      }
+      agent.steer(createUserMessage({
+        content: [{ type: 'text', text: '阶段总结已显示，但刚才被拦截的后续工作尚未完成。请继续原任务，不要再次只输出总结；若任务已结束或无法继续，请给出明确的最终结果或未完成原因。' }],
+        source: { kind: SOURCE, form: 'notice', summary: '请继续刚才被拦截的原任务，阶段总结不代表任务完成。', trigger: 'resume' },
+      }))
+      return
+    }
     if (state.stopCorrections > 0) {
       agent.cancel({ kind: 'hook', reason: `${MARKER} 纠正后仍未输出阶段总结，已停止本轮；下一阶段未执行。` })
       return

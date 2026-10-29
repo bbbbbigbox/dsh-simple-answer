@@ -31,7 +31,7 @@ async function run(t, responses, onWork = () => {}) {
   ctx.on('agent/assistant-stream', ({ frame }) => {
     if (frame.type === 'chunk' && frame.chunk.type === 'text-delta') order.push(`text:${frame.chunk.text}`)
   })
-  registerWork(ctx, async () => { order.push('body:work'); onWork(); return 'read: 42' })
+  registerWork(ctx, async (_, exec) => { order.push('body:work'); await onWork(exec); return 'read: 42' })
   class ScriptAdapter extends LlmAdapter {
     async *stream(request) {
       const response = responses[requests.length]
@@ -109,7 +109,7 @@ test('a summary completed after tool streaming starts cannot unlock execution', 
       yield { type: 'block-end', index: 1, block: c }
       yield { type: 'finish', reason: { kind: 'tool-calls' } }
     },
-    [text(summary)],
+    [text(summary)], [text('本次验证已结束，不执行后续命令。')],
   ], () => executed++)
   assert.equal(executed, 1)
   assert.equal(events.filter(e => e.type === 'tool/result' && e.data.message.isError).length, 1)
@@ -120,7 +120,7 @@ test('reused provider call IDs across steps cannot bypass the pending gate', asy
   const first = { ...tool('work'), id: 'reused-id' }
   const checkpoint = { ...tool('substep_checkpoint', checkpointArgs), id: 'reused-id' }
   const { events } = await run(t, [
-    [first], [checkpoint], [tool('work')], [text(summary)],
+    [first], [checkpoint], [tool('work')], [text(summary)], [text('本次验证已结束，不执行后续命令。')],
   ], () => executed++)
   assert.equal(executed, 1)
   assert.equal(events.filter(e => e.type === 'tool/result' && e.data.message.isError).length, 1)
@@ -136,4 +136,93 @@ test('real AgentLoop stops after three blocked attempts without executing more w
   assert.equal(requests.length, 5)
   assert.equal(events.at(-1).data.reason.kind, 'aborted')
   assert.equal(events.at(-1).data.reason.reason.kind, 'hook')
+})
+
+test('real AgentLoop requests a checkpoint proactively when the model omitted it', async t => {
+  let executed = 0
+  const { events, order, requests } = await run(t, [
+    [tool('work')], [tool('work')], [tool('work')],
+    [tool('substep_checkpoint', checkpointArgs)],
+    [text(summary), tool('work')], [text('完成。')],
+  ], () => executed++)
+  const request = requests[3]
+  assert.ok(request.messages.some(m => m.source?.kind === 'dsh-concise-replies' && m.source?.trigger === 'progress'))
+  assert.equal(events.filter(e => e.type === 'user/message' && e.data.source.trigger === 'progress').length, 1)
+  assert.equal(executed, 4)
+  const fourthBody = order.flatMap((value, index) => value === 'body:work' ? [index] : [])[3]
+  assert.ok(order.indexOf(`text:${summary}`) < fourthBody)
+})
+
+test('ignoring the proactive reminder still blocks the fourth tool step', async t => {
+  let executed = 0
+  const { events } = await run(t, [
+    [tool('work')], [tool('work')], [tool('work')], [tool('work')],
+    [tool('substep_checkpoint', checkpointArgs)], [text(summary), tool('work')], [text('完成。')],
+  ], () => executed++)
+  assert.equal(executed, 4)
+  assert.equal(events.filter(e => e.type === 'tool/result' && e.data.message.isError).length, 1)
+})
+
+test('the real scheduler drains the third batch before requiring its progress summary', async t => {
+  let executed = 0
+  const { events } = await run(t, [
+    [tool('work')], [tool('work')], [tool('work'), tool('work')],
+    [tool('substep_checkpoint', checkpointArgs)], [text(summary), tool('work')], [text('完成。')],
+  ], () => executed++)
+  assert.equal(executed, 5)
+  assert.equal(events.filter(e => e.type === 'tool/result' && e.data.message.isError).length, 0)
+})
+
+test('a short task can finish directly without a checkpoint reminder', async t => {
+  const { events } = await run(t, [[tool('work')], [tool('work')], [text('完成。')]])
+  assert.equal(events.filter(e => e.type === 'user/message' && e.data.source.kind === 'dsh-concise-replies').length, 0)
+  assert.equal(events.at(-1).data.reason.kind, 'completed')
+})
+
+test('hiding checkpoints during work prevents an unreachable proactive request', async t => {
+  let executed = 0
+  const { requests } = await run(t, [
+    [tool('work')], [tool('work')], [tool('work')], [tool('work')], [text('完成。')],
+  ], async exec => {
+    if (++executed === 3) await exec.agent.ctx.plugin({ inject: ['tools'], apply: scoped => {
+      scoped.tools.restrict({ deny: ['substep_checkpoint'] })
+    } })
+  })
+  assert.ok(!requests[3].tools.some(t => t.name === 'substep_checkpoint'))
+  assert.ok(!requests[3].messages.some(m => m.source?.kind === 'dsh-concise-replies' && m.source?.trigger === 'progress'))
+})
+
+test('after a blocked execution, correcting only the summary resumes the original work once', async t => {
+  let executed = 0
+  const { requests, events } = await run(t, [
+    [tool('work')], [tool('substep_checkpoint', checkpointArgs)], [tool('work')],
+    [text(summary)], [tool('work')], [text('完成。')],
+  ], () => executed++)
+  assert.equal(executed, 2)
+  assert.equal(requests.length, 6)
+  assert.equal(events.filter(e => e.type === 'user/message' && e.data.source.trigger === 'resume').length, 1)
+})
+
+test('a completed text answer after the summary does not trigger extra work', async t => {
+  const { requests, events } = await run(t, [
+    [tool('work')], [tool('substep_checkpoint', checkpointArgs)], [tool('work')],
+    [text(summary + '\n\n任务已结束，无须执行后续命令。')],
+  ])
+  assert.equal(requests.length, 4)
+  assert.equal(events.filter(e => e.type === 'user/message' && e.data.source.trigger === 'resume').length, 0)
+})
+
+test('a standalone summary without blocked execution intent may end normally', async t => {
+  const { requests } = await run(t, [[tool('work')], [tool('substep_checkpoint', checkpointArgs)], [text(summary)]])
+  assert.equal(requests.length, 3)
+})
+
+test('resume notification is bounded if the model only repeats the summary', async t => {
+  const { requests, events } = await run(t, [
+    [tool('work')], [tool('substep_checkpoint', checkpointArgs)], [tool('work')],
+    [text(summary)], [text(summary)],
+  ])
+  assert.equal(requests.length, 5)
+  assert.equal(events.filter(e => e.type === 'user/message' && e.data.source.trigger === 'resume').length, 1)
+  assert.equal(events.at(-1).data.reason.kind, 'aborted')
 })
