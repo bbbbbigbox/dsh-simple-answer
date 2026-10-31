@@ -63,6 +63,29 @@ test('real AgentLoop publishes the summary before the next tool body', async t =
   assert.equal(events.at(-1).data.reason.kind, 'completed')
 })
 
+test('an end-of-work checkpoint leads straight to the final body without a three-item prefix', async t => {
+  const { events, requests } = await run(t, [
+    [tool('work')],
+    [tool('substep_checkpoint', { ...checkpointArgs, next_method: '不再补测，直接汇总安装与用法。', next_purpose: '交付可复用的使用说明。' })],
+    [text('已完成核对，结果为 42。')],
+  ])
+  assert.equal(requests.length, 3)
+  assert.equal(events.filter(e => e.type === 'user/message' && e.data.source.kind === 'dsh-concise-replies').length, 0)
+  const texts = events.filter(e => e.type === 'assistant/message').flatMap(e => e.data.message.content.filter(b => b.type === 'text').map(b => b.text))
+  assert.deepEqual(texts, ['已完成核对，结果为 42。'])
+  assert.equal(events.at(-1).data.reason.kind, 'completed')
+})
+
+test('the progress fallback is not requested again after a final-response checkpoint', async t => {
+  const { events } = await run(t, [
+    [tool('work')], [tool('work')], [tool('work')],
+    [tool('substep_checkpoint', { ...checkpointArgs, next_method: '直接给出最终结论。', next_purpose: '回答用户。' })],
+    [text('已完成，结果为 42。')],
+  ])
+  assert.equal(events.filter(e => e.type === 'user/message' && e.data.source.trigger === 'progress').length, 1)
+  assert.equal(events.at(-1).data.reason.kind, 'completed')
+})
+
 test('a streamed soft-line summary is shown once without a correction or blocked work', async t => {
   const displayed = summary.replaceAll('\\\n', '\n')
   const { events } = await run(t, [
@@ -70,7 +93,7 @@ test('a streamed soft-line summary is shown once without a correction or blocked
     [text(displayed), tool('work')], [text('已完成，结果为 43。')],
   ])
   const publicSummaries = events.filter(e => e.type === 'assistant/message' &&
-    e.data.message.content.some(b => b.type === 'text' && b.text.startsWith('上一小步：')))
+    e.data.message.content.some(b => b.type === 'text' && b.text.startsWith('当前进度：')))
   assert.equal(publicSummaries.length, 1)
   assert.equal(events.filter(e => e.type === 'tool/result' && e.data.message.isError).length, 0)
   assert.equal(events.filter(e => e.type === 'user/message' && e.data.source.kind === 'dsh-concise-replies').length, 0)
@@ -86,7 +109,7 @@ test('an oversized checkpoint can be compressed before its only public summary',
   ])
   const publicText = events.filter(e => e.type === 'assistant/message').flatMap(e =>
     e.data.message.content.filter(b => b.type === 'text').map(b => b.text))
-  assert.equal(publicText.filter(s => s.startsWith('上一小步：')).length, 1)
+  assert.equal(publicText.filter(s => s.startsWith('当前进度：')).length, 1)
   assert.ok(publicText.every(s => !s.includes(draft.previous_result)))
   assert.equal(events.filter(e => e.type === 'tool/result' && e.data.message.isError).length, 1)
   assert.equal(events.at(-1).data.reason.kind, 'completed')
@@ -130,10 +153,10 @@ test('a summary completed after tool streaming starts cannot unlock execution', 
     [tool('work')], [tool('substep_checkpoint', checkpointArgs)],
     function* () {
       yield { type: 'block-start', index: 0, blockType: 'text' }
-      yield { type: 'text-delta', index: 0, text: '上一小步：' }
+      yield { type: 'text-delta', index: 0, text: '当前进度：' }
       yield { type: 'block-start', index: 1, blockType: 'tool-call' }
       yield { type: 'tool-call-delta', index: 1, id: c.id, name: c.name, argumentsDelta: c.arguments }
-      yield { type: 'text-delta', index: 0, text: summary.slice('上一小步：'.length) }
+      yield { type: 'text-delta', index: 0, text: summary.slice('当前进度：'.length) }
       yield { type: 'block-end', index: 0, block: text(summary) }
       yield { type: 'block-end', index: 1, block: c }
       yield { type: 'finish', reason: { kind: 'tool-calls' } }

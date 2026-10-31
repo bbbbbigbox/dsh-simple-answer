@@ -68,8 +68,20 @@ function publicPrefix(data) {
 }
 
 const summaryBreak = String.raw`(?:\\[ \t]*\r?\n|[ \t]*\r?\n(?:[ \t]*\r?\n)?)`
-const summaryPattern = new RegExp(`^上一小步[：:]([^\\r\\n]+?)${summaryBreak}下一小步[：:]([^\\r\\n]+?)${summaryBreak}目的[：:]([^\\r\\n]+)`)
-const incomplete = text => /失败|报错|中断|未能|尚未|未完成|无法|受阻/u.test(text)
+const summaryPattern = new RegExp(`^(?:当前进度|上一(?:小)?步)[：:]([^\\r\\n]+?)${summaryBreak}下一(?:小)?步[：:]([^\\r\\n]+?)${summaryBreak}目的[：:]([^\\r\\n]+)`)
+const incomplete = text => /失败|报错|中断|尚未|未(?:能|完成|读|运行|执行|安装|验证|检查|测试|取得|获得|确认|获取|写|保存|处理|找到|解决|成功)|无法|受阻/u.test(text)
+
+// Only explicit answer delivery qualifies. Mixed or ambiguous work retains the gate.
+function isFinalResponse(method) {
+  const parts = method.trim().split(/[，,；;。]|然后|接着|并且?/u).map(s => s.trim()).filter(Boolean)
+  const active = parts.filter(part => !/^(?:不再|无需|不用)(?:再)?(?:补测|测试|检查|核对|验证|调用工具|执行命令|额外工具|额外操作|继续工作)$/u.test(part))
+  // Closed answer-delivery grammar: never infer arbitrary suffixes are harmless.
+  const reply = /^(?:直接|仅|只)?(?:回答|回复|答复)(?:用户(?:的问题|请求)?|原问题|当前问题)?$/u
+  const deliver = /^(?:直接|仅|只)?(?:给出|汇总|总结|整理|交付|输出)(?:最终|本次|当前|本轮|简短)?(?:结论|结果|答案|答复|回复|说明|使用说明|用法|安装(?:与|和)?用法|函数封装版写法与说明|(?:检查|测试|验证|核对|运行)结果)$/u
+  return active.length > 0 && active.every(part => reply.test(part) || deliver.test(part))
+}
+
+const currentLabels = summary => summary.replace(/^上一(?:小)?步/u, '当前进度').replace(/(\n)下一小步/u, '$1下一步')
 
 function comparable(text) {
   return text.normalize('NFKC').toLowerCase().replace(/[\p{P}\p{S}\s]/gu, '')
@@ -150,7 +162,12 @@ function fold(state, event) {
     if (data.message.isError || data.meta?.kind !== META) return state
     const parsed = checkpointSchema.safeParse(data.meta)
     if (!parsed.success) return state
-    if (state.checkpoints.some(c => c.checkpoint_id === parsed.data.checkpoint_id)) return failedStep(state, data.step)
+    if (state.checkpoints.some(c => c.checkpoint_id === parsed.data.checkpoint_id)) {
+      const failed = failedStep(state, data.step)
+      return data.meta.final_response ? { ...failed, pending: null, resume: null, reminderSent: true } : failed
+    }
+    if (data.meta.final_response) return { ...state, pending: null, resume: null, reminderSent: true,
+      checkpoints: [...state.checkpoints, parsed.data], failures: 0, lastFailureStep: null }
     return { ...state, pending: parsed.data, checkpoints: [...state.checkpoints, parsed.data], failures: 0, lastFailureStep: null }
   }
   return { ...state, failures: 0, lastFailureStep: null, resume: null,
@@ -189,21 +206,23 @@ function makeCheckpoint(args, state) {
     if (!result) throw new Error(`${MARKER} 找不到 ${name} 的结果依据；请引用本轮最近 32 条工具结果中的原文，不能引用计划或检查点卡片。`)
     return result.seq
   })
-  const summary = [`上一小步：${literalMarkdown(previous)}`, `下一小步：${literalMarkdown(method)}`, `目的：${literalMarkdown(purpose)}`].join('\\' + '\n')
+  const summary = [`当前进度：${literalMarkdown(previous)}`, `下一步：${literalMarkdown(method)}`, `目的：${literalMarkdown(purpose)}`].join('\\' + '\n')
   const evidence_seqs = [...new Set(seqs)].sort((a, b) => a - b)
-  const digest = createHash('sha256').update(JSON.stringify([state.turn, state.boundary, summary, evidence_seqs])).digest('hex').slice(0, 32)
+  // Preserve identities already stored with the original display labels.
+  const identitySummary = summary.replace(/^当前进度/u, '上一小步').replace(/(\n)下一步/u, '$1下一小步')
+  const digest = createHash('sha256').update(JSON.stringify([state.turn, state.boundary, identitySummary, evidence_seqs])).digest('hex').slice(0, 32)
   return { checkpoint_id: `substep-${digest}`, summary, evidence_seqs }
 }
 
 export function installCheckpoints(ctx) {
-  ctx.sessionProjections.register({ key: KEY, stateVersion: 4, stateSchema, init: () => initial(), apply: fold })
+  ctx.sessionProjections.register({ key: KEY, stateVersion: 5, stateSchema, init: () => initial(), apply: fold })
   const stateOf = agent => ctx.sessionProjections.stateOf(agent.session, KEY)
   const visibility = new WeakMap()
   const denials = new Map()
   const liveFailures = new WeakMap()
-  const correction = state => `${MARKER} 尚未显示阶段总结。下一条助手消息须先逐行输出以下普通文本，再调用执行工具；不要再次登记检查点：\n${state.pending.summary}`
+  const correction = state => `${MARKER} 尚未显示阶段总结。下一条助手消息须先逐行输出以下普通文本，再调用执行工具；不要再次登记检查点：\n${currentLabels(state.pending.summary)}`
   const checkpointRequest = `${MARKER} 已连续完成 ${MAX_SILENT_STEPS} 个有结果的工具步骤，仍没有阶段进度总结。若任务已完成，直接给最终结果；若还需继续工具工作，先单独调用 substep_checkpoint，依据最近已有的工具结果登记已完成/未完成的进展，再原样输出返回的三行总结，然后才继续。不要额外执行工具来凑依据，不要再次省略检查点。`
-  const plainProgressRequest = '连续工具工作尚无进度总结，但最近结果没有足够的可引用文字。若任务已完成，直接给最终结果；若还需继续，先在普通回复中简短说明上一小步、下一小步和目的。不要编造依据或额外调用工具来凑检查点。'
+  const plainProgressRequest = '连续工具工作尚无进度总结，但最近结果没有足够的可引用文字。若任务已完成，直接给最终结果；若还需继续，先在普通回复中简短说明当前进度、下一步和目的。不要编造依据或额外调用工具来凑检查点。'
   const canCheckpoint = agent => ctx.tools.schemas(agent).some(tool => tool.name === TOOL) &&
     (visibility.get(agent) ?? (agent.session.requestHeader()?.tools.some(tool => tool.name === TOOL) ?? true))
 
@@ -226,14 +245,14 @@ export function installCheckpoints(ctx) {
 
   ctx.systemPrompt.section({
     name: 'dsh-concise-replies:substep-checkpoints', order: 10310, interpolate: false,
-    text: `按任务实际推进识别阶段：取得可核实的阶段结果、准备转入不同目标或方法时，先单独调用 substep_checkpoint 登记转段。普通读取、同一目标下的连续操作或重试不逐次总结；首个小步无上一小步时不造总结，任务结束直接给最终结果。整理答案、汇总结论和交付结果不算下一小步，不为这些动作登记检查点或再写三项总结。不要为了检查点额外调用工具。\n检查点三项各用一句：previous_result 最多40字符，next_method 最多32字符，next_purpose 最多24字符；三项只交代阶段结论、下一动作及目的，不罗列项目名、star数、文件名或操作经过。示例：上一小步「已核实主要竞品，少量项目仍待补查。」；下一小步「补查剩余项目的状态。」；目的「形成可靠的同类项目清单。」。evidence 从本轮最近的工具结果逐字引用，失败必须明确未完成。它只能核对引用来源，不能替你证明任务成功。没有可引用的工具输出时，不虚构依据，直接用同样简短的三行格式总结已确认的文字工作。\n检查点必须作为模型直接调用的唯一工具，不要与下一阶段的执行工具并列，不要嵌入 run_code。返回后，下一条普通助手消息先原样流式输出 summary 的三行「上一小步：…」「下一小步：…」「目的：…」，不再扩写，然后才能调用下一阶段工具；工具卡片不算总结。下一阶段确有新的文字工作时也先写总结再写内容；仅给最终答复时不登记检查点。重复登记得到同一检查点时，不重复已经显示的总结。\n用户改变目标时重新判断边界和授权；中断或检查点失败只报告已确认的进展，不声称下一阶段已执行。缺少总结被拦截后，按提示补写再继续；不要重复调用失败工具。只总结可核实工作，不引用、输出或宣称取得未提供的原始思考流。`,
+    text: `按任务实际推进识别阶段：取得可核实的阶段结果、准备转入不同目标或方法时，先单独调用 substep_checkpoint 登记转段。普通读取、同一目标下的连续操作或重试不逐次总结；尚无可核实结果时不造总结，任务结束直接给最终结果。整理答案、汇总结论和交付结果不算下一步，不为这些动作登记检查点或再写三项总结。不要为了检查点额外调用工具。\n检查点三项各用一句：previous_result 最多40字符，next_method 最多32字符，next_purpose 最多24字符；三项只交代阶段结论、下一动作及目的，不罗列项目名、star数、文件名或操作经过。示例：当前进度「已核实主要竞品，少量项目仍待补查。」；下一步「补查剩余项目的状态。」；目的「形成可靠的同类项目清单。」。evidence 从本轮最近的工具结果逐字引用，失败必须明确未完成。它只能核对引用来源，不能替你证明任务成功。没有可引用的工具输出时，不虚构依据，直接用同样简短的三行格式总结已确认的文字工作。\n检查点必须作为模型直接调用的唯一工具，不要与下一阶段的执行工具并列，不要嵌入 run_code。返回后，下一条普通助手消息先原样流式输出 summary 的三行「当前进度：…」「下一步：…」「目的：…」，不再扩写，然后才能调用下一阶段工具；工具卡片不算总结。下一阶段确有新的文字工作时也先写总结再写内容；仅给最终答复时不登记检查点；即使误登记，发现不再有实际工作时也直接给最终答案，不把三项总结拼到正文。重复登记得到同一检查点时，不重复已经显示的总结。\n用户改变目标时重新判断边界和授权；中断或检查点失败只报告已确认的进展，不声称下一阶段已执行。缺少总结被拦截后，按提示补写再继续；不要重复调用失败工具。只总结可核实工作，不引用、输出或宣称取得未提供的原始思考流。`,
   })
 
   ctx.tools.register(defineTool({
     name: TOOL,
-    description: '在取得可核实的阶段结果、准备切换目标或方法且仍有实质工作时登记检查点。整理最终答案不算新阶段，直接回答即可。各字段用原始纯文本，不加 Markdown 转义。必须单独调用，不与其他工具并列；返回后先在普通助手消息中原样输出 summary，保留转义及行尾反斜杠换行，再执行下一阶段。不是每次读文件或重试都调用。依据为已有工具输出，不是原始思考。',
+    description: '在取得可核实的阶段结果、准备切换目标或方法且仍有实质工作时登记检查点。整理最终答案不算新阶段，直接回答即可；误登记的明确答案交付会返回 final_response=true，此时不要输出三项。各字段用原始纯文本，不加 Markdown 转义。必须单独调用，不与其他工具并列；返回后先在普通助手消息中原样输出 summary，保留转义及行尾反斜杠换行，再执行下一阶段。不是每次读文件或重试都调用。依据为已有工具输出，不是原始思考。',
     parameters: {
-      previous_result: { type: 'string', required: true, description: '最多40字符，一行一句阶段结论，不列项目清单或逐项数值；未完成要明确说未完成。' },
+      previous_result: { type: 'string', required: true, description: '最多40字符，一行一句说明当前已确认的进度，不列项目清单或逐项数值；未完成要明确说未完成。' },
       next_method: { type: 'string', required: true, description: '最多32字符，一行一句说明下一动作，不列操作清单。' },
       next_purpose: { type: 'string', required: true, description: '最多24字符，一行一句说明下一动作的目的。' },
       evidence: { type: 'array', required: true, items: { type: 'object', additionalProperties: false, properties: {
@@ -245,19 +264,24 @@ export function installCheckpoints(ctx) {
         checkpoint_id: { type: 'string', required: true }, summary: { type: 'string', required: true },
         duplicate: { type: 'boolean', required: true }, evidence_seqs: { type: 'array', items: { type: 'integer' }, required: true },
         summary_required: { type: 'boolean', required: true },
+        final_response: { type: 'boolean', required: true },
       } },
-      render: (_, value) => [{ type: 'text', text: value.summary_required
-        ? `检查点 ${value.checkpoint_id}${value.duplicate ? '（已登记，请勿重复调用）' : ' 已登记'}。工具卡片不算总结；下一条普通助手消息先原样输出（保留行尾反斜杠换行及文字转义，以便三项分行显示）：\n${value.summary}\n输出后再执行下一小步；若用户改变目标则重新判断。`
+      render: (_, value) => [{ type: 'text', text: value.final_response
+        ? '后续只有交付答案，直接输出最终答复；不要输出当前进度、下一步和目的，不要再次登记检查点，也不要把三项总结放进最终正文。'
+        : value.summary_required
+        ? `检查点 ${value.checkpoint_id}${value.duplicate ? '（已登记，请勿重复调用）' : ' 已登记'}。工具卡片不算总结；下一条普通助手消息先原样输出（保留行尾反斜杠换行及文字转义，以便三项分行显示）：\n${value.summary}\n输出后再执行下一步；若用户改变目标则重新判断。`
         : `检查点 ${value.checkpoint_id} 已登记且总结已显示，无须重复总结或再次登记。按当前任务继续，结束时直接给最终结果。` }],
-      presentationMeta: (_, value) => ({ kind: META, checkpoint_id: value.checkpoint_id, summary: value.summary, evidence_seqs: value.evidence_seqs }),
+      presentationMeta: (_, value) => ({ kind: META, checkpoint_id: value.checkpoint_id, summary: value.summary, evidence_seqs: value.evidence_seqs, final_response: value.final_response }),
     },
     async execute(args, exec) {
       if (!exec.agent) throw new Error(`${MARKER} 检查点需要当前 Agent 的会话记录。`)
       const state = stateOf(exec.agent)
       const checkpoint = makeCheckpoint(args, state)
-      if (state.pending && state.pending.checkpoint_id !== checkpoint.checkpoint_id) throw new Error(correction(state))
+      const final_response = isFinalResponse(args.next_method)
+      if (!final_response && state.pending && state.pending.checkpoint_id !== checkpoint.checkpoint_id) throw new Error(correction(state))
       const duplicate = state.checkpoints.some(c => c.checkpoint_id === checkpoint.checkpoint_id)
-      return { ...checkpoint, duplicate, summary_required: !duplicate || state.pending?.checkpoint_id === checkpoint.checkpoint_id }
+      return { ...checkpoint, ...(final_response ? { summary: '' } : {}), duplicate, final_response,
+        summary_required: !final_response && (!duplicate || state.pending?.checkpoint_id === checkpoint.checkpoint_id) }
     },
   }))
 

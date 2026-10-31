@@ -78,4 +78,4 @@ export const checkpointArgs = {
   previous_result: '已读取数值 42。', next_method: '计算 42 加 1。', next_purpose: '核验结果是否为 43。',
   evidence: [{ tool_name: 'work', excerpt: 'read: 42' }],
 }
-export const summary = ['上一小步：已读取数值 42。', '下一小步：计算 42 加 1。', '目的：核验结果是否为 43。'].join('\\' + '\n')
+export const summary = ['当前进度：已读取数值 42。', '下一步：计算 42 加 1。', '目的：核验结果是否为 43。'].join('\\' + '\n')
