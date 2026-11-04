@@ -1,6 +1,6 @@
 import { installCheckpoints } from './checkpoint.js'
 
-export const name = 'dsh-concise-replies'
+export const name = 'dsh-simple-answer'
 export const inject = ['systemPrompt', 'tools', 'sessionProjections']
 
 const responseGuidance = `请用中文与用户协作。面向用户的每次回复，先用一句话给出直接答案、主要发现或任务结果，再只补充理解或使用它所必需的解释。默认最终回复为 1–3 个短段或不超过 3 条要点，按100个字符安排内容，最多150个字符；比较或同时回答多个问题时，按200个字符安排内容，最多300个字符。这里按整段文字计数：汉字、每个英文字母、数字、标点和空格各算一个字符，不是只数汉字，也不是按英文单词计数。预留余量，不要贴着上限写；先在篇幅内安排答案，再输出，不要先写长答再追加短版。除用户明确要求展开或交付物必须完整外，遵守这个篇幅；任务复杂本身不构成展开理由。不要把完整推导、搜集过程和全量检索结果都写出来。
@@ -13,7 +13,7 @@ const responseGuidance = `请用中文与用户协作。面向用户的每次回
 
 export function apply(ctx) {
   ctx.systemPrompt.section({
-    name: 'dsh-concise-replies:response-style',
+    name: `${name}:response-style`,
     order: 10300,
     text: responseGuidance,
     interpolate: false,

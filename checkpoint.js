@@ -4,6 +4,7 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { z } from 'zod'
 
 const TOOL = 'substep_checkpoint'
+// Keep persisted identifiers stable so sessions created before the package rename still replay.
 const KEY = 'dsh-concise-replies:checkpoints'
 const MARKER = '[SUBSTEP_CHECKPOINT]'
 const META = 'dsh-concise-replies/checkpoint/v1'
@@ -244,7 +245,7 @@ export function installCheckpoints(ctx) {
   })
 
   ctx.systemPrompt.section({
-    name: 'dsh-concise-replies:substep-checkpoints', order: 10310, interpolate: false,
+    name: 'dsh-simple-answer:substep-checkpoints', order: 10310, interpolate: false,
     text: `按任务实际推进识别阶段：取得可核实的阶段结果、准备转入不同目标或方法时，先单独调用 substep_checkpoint 登记转段。普通读取、同一目标下的连续操作或重试不逐次总结；尚无可核实结果时不造总结，任务结束直接给最终结果。整理答案、汇总结论和交付结果不算下一步，不为这些动作登记检查点或再写三项总结。不要为了检查点额外调用工具。\n检查点三项各用一句：previous_result 最多40字符，next_method 最多32字符，next_purpose 最多24字符；三项只交代阶段结论、下一动作及目的，不罗列项目名、star数、文件名或操作经过。示例：当前进度「已核实主要竞品，少量项目仍待补查。」；下一步「补查剩余项目的状态。」；目的「形成可靠的同类项目清单。」。evidence 从本轮最近的工具结果逐字引用，失败必须明确未完成。它只能核对引用来源，不能替你证明任务成功。没有可引用的工具输出时，不虚构依据，直接用同样简短的三行格式总结已确认的文字工作。\n检查点必须作为模型直接调用的唯一工具，不要与下一阶段的执行工具并列，不要嵌入 run_code。返回后，下一条普通助手消息先原样流式输出 summary 的三行「当前进度：…」「下一步：…」「目的：…」，不再扩写，然后才能调用下一阶段工具；工具卡片不算总结。下一阶段确有新的文字工作时也先写总结再写内容；仅给最终答复时不登记检查点；即使误登记，发现不再有实际工作时也直接给最终答案，不把三项总结拼到正文。重复登记得到同一检查点时，不重复已经显示的总结。\n用户改变目标时重新判断边界和授权；中断或检查点失败只报告已确认的进展，不声称下一阶段已执行。缺少总结被拦截后，按提示补写再继续；不要重复调用失败工具。只总结可核实工作，不引用、输出或宣称取得未提供的原始思考流。`,
   })
 
