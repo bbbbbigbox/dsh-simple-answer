@@ -51,10 +51,10 @@
 
 ## 安装到 DSH 桌面版
 
-1. 克隆公开仓库，并在目标代码分支安装运行依赖：
+1. 克隆仓库，并在目标代码分支安装运行依赖：
 
    ```bash
-   gh repo clone bbbbbigbox/dsh-concise-replies dsh-simple-answer
+   gh repo clone bbbbbigbox/dsh-simple-answer
    cd dsh-simple-answer
    pnpm install --prod
    ```
@@ -127,6 +127,5 @@ Agent 测试使用脚本流替代远程模型，证明运行时门禁与流顺�
 
 ## 0.2.5 更新
 
-- 插件包名、导出名称和配置引用统一为 `dsh-simple-answer`；历史会话的状态键及事件来源标识保持兼容。仓库地址仍指向现有远端。
 - 将 `dsh-llm` 和 `dsh-tools` 从生产依赖改为宿主 peer 依赖，避免本地链接插件加载独立的旧版 DSH 公共包；开发测试仍固定使用 `0.2.1-rc.3`。
 - 验证宿主 `0.2.1-rc.5` 下两个导出函数共享同一实例、插件加载与检查点注册成功，生产安装不再下载 DSH 公共包。参见[依赖修复验证](docs/verification/2026-11-04-host-dependencies.md)。

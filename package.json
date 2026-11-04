@@ -6,7 +6,7 @@
   "main": "./index.js",
   "repository": {
     "type": "git",
-    "url": "https://github.com/bbbbbigbox/dsh-concise-replies.git"
+    "url": "https://github.com/bbbbbigbox/dsh-simple-answer.git"
   },
   "files": [
     "index.js",

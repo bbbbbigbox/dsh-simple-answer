@@ -1,4 +1,4 @@
-# dsh-simple-answer 宿主依赖与命名修复验证
+# dsh-simple-answer 宿主依赖修复验证
 
 日期：2026-11-04（Asia/Shanghai）。插件：`0.2.4` → `0.2.5`。
 
@@ -41,20 +41,3 @@
 ## 生效范围
 
 以上证明依赖实例与插件装载正常，不等同于完整的 `rc.5` 真实模型会话验收，也不证明旧依赖已造成具体故障。桌面当前进程未重启，已有模块缓存不会因磁盘声明修改而自动消失；升级后须完整退出并重启 DSH。
-
-## 按用户指定名称修正
-
-用户明确插件名称为 `dsh-simple-answer`。已统一 package 名、入口导出名称、Cordis 的模块引用、系统提示词片段名称及 README。现有远端仓库地址仍为 `https://github.com/bbbbbigbox/dsh-concise-replies.git`，未更改远端；README 克隆命令显式使用 `dsh-simple-answer` 作为本地目录名。
-
-历史会话所用的 `dsh-concise-replies:checkpoints` 状态键、`dsh-concise-replies/checkpoint/v1` 元数据类型及事件来源标识保持不变，确保重放、去重和有限纠正仍识别旧记录。原工作区路径保持为 `<project-root>`。
-
-本机桌面 profile 的迁移：
-
-- `$DSH_HOME/profiles/desktop/package.json` 中的安装依赖名与 bundle 引用改为 `dsh-simple-answer`。
-- 同步该目录的 `pnpm-lock.yaml` 与 `node_modules/.pnpm/lock.yaml` 中的链接依赖键。
-- 将原符号链接 `node_modules/dsh-concise-replies` 直接重命名为 `node_modules/dsh-simple-answer`，目标仍为原工作区；原路径已复查不存在，新链接可解析。未删除链接目标或其他内容。
-- 三份原配置及链接原路径、目标记录保留在 `<temporary-directory>`，可用于恢复。
-
-更名后的 57 项测试通过；独立进程读取实际 desktop profile，确认解析表的链接根为 `dsh-simple-answer`，通过新链接导入的插件导出名称正确、共享宿主 `rc.5` 实例且检查点工具注册成功。更名后的生产包 `dsh-simple-answer-0.2.5.tgz` 也通过隔离安装和宿主加载验证，只安装插件与 `zod`。
-
-实际桌面进程尚未重启；以上验证没有操作正在运行的会话。
