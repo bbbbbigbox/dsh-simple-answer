@@ -250,6 +250,56 @@ test('a short task can finish directly without a checkpoint reminder', async t =
   assert.equal(events.at(-1).data.reason.kind, 'completed')
 })
 
+test('a protocol-only final response receives one answer repair', async t => {
+  for (const broken of ['\n</｜｜DSML｜｜ invoke>\n</｜｜DSML｜｜ calls>', '\n</pre>\n</assignment>']) {
+    const { events, requests } = await run(t, [[text(broken)], [text('只补写关键方法即可。')]])
+    assert.equal(requests.length, 2)
+    assert.equal(events.filter(e => e.type === 'user/message' && e.data.source.trigger === 'answer').length, 1)
+    const last = events.filter(e => e.type === 'assistant/message').at(-1)
+    assert.equal(last.data.message.content.filter(b => b.type === 'text').map(b => b.text).join(''), '只补写关键方法即可。')
+    assert.equal(events.at(-1).data.reason.kind, 'completed')
+  }
+})
+
+test('an empty or reasoning-only final response receives one answer repair', async t => {
+  for (const content of [[], [text(' \n\t')], [{ type: 'reasoning', text: 'Internal deliberation.' }]]) {
+    const { events, requests } = await run(t, [content, [text('结果为 42。')]])
+    assert.equal(requests.length, 2)
+    assert.equal(events.filter(e => e.type === 'user/message' && e.data.source.trigger === 'answer').length, 1)
+    assert.equal(events.at(-1).data.reason.kind, 'completed')
+  }
+})
+
+test('an answer repair that remains unusable stops visibly instead of looping', async t => {
+  const broken = '\n</pre>\n</assignment>'
+  const { events, requests } = await run(t, [[text(broken)], [text(broken)]])
+  assert.equal(requests.length, 2)
+  assert.equal(events.filter(e => e.type === 'user/message' && e.data.source.trigger === 'answer').length, 1)
+  assert.equal(events.at(-1).data.reason.kind, 'aborted')
+  assert.equal(events.at(-1).data.reason.reason.kind, 'hook')
+  assert.match(events.at(-1).data.reason.reason.reason, /正文/)
+})
+
+test('answer repair cannot repeat completed tool work', async t => {
+  const { events, order, requests } = await run(t, [
+    [tool('work')], [text('</pre>\n</assignment>')], [tool('work')],
+  ])
+  assert.equal(order.filter(value => value === 'body:work').length, 1)
+  assert.equal(requests.length, 3)
+  assert.equal(events.at(-1).data.reason.kind, 'aborted')
+  assert.equal(events.at(-1).data.reason.reason.kind, 'hook')
+})
+
+test('short answers and explained or fenced tags are preserved without repair', async t => {
+  for (const answer of ['0', '否。', '</pre>', '</assignment>', '</｜｜DSML｜｜ invoke>', '</｜｜DSML｜｜ calls>', '闭合标签是 </pre> 和 </assignment>。', '```html\n</pre>\n</assignment>\n```']) {
+    const { events, requests } = await run(t, [[text(answer)]])
+    assert.equal(requests.length, 1)
+    assert.equal(events.filter(e => e.type === 'user/message' && e.data.source.kind === 'dsh-concise-replies').length, 0)
+    assert.equal(events.find(e => e.type === 'assistant/message').data.message.content[0].text, answer)
+    assert.equal(events.at(-1).data.reason.kind, 'completed')
+  }
+})
+
 test('hiding checkpoints during work prevents an unreachable proactive request', async t => {
   let executed = 0
   const { requests } = await run(t, [

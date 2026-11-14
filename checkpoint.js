@@ -12,6 +12,7 @@ const SOURCE = 'dsh-concise-replies'
 const MAX_SILENT_STEPS = 3
 const DENIAL_CODE = 'SUBSTEP_CHECKPOINT_DENIED'
 const SUMMARY_CODE = 'SUBSTEP_SUMMARY_REQUIRED'
+const ANSWER_CODE = 'FINAL_ANSWER_REQUIRED'
 const textOf = content => content.filter(b => b.type === 'text').map(b => b.text).join('')
 const callSchema = z.object({ id: z.string(), name: z.string() })
 const checkpointSchema = z.object({
@@ -27,11 +28,23 @@ const stateSchema = z.object({
   silentSteps: z.array(z.number()), reminderSent: z.boolean(),
   resume: z.object({ summary: z.string(), reminded: z.boolean() }).nullable(),
   lastSummarySeq: z.number(),
+  invalidFinal: z.boolean(), answerCorrections: z.number(),
 })
 
 function initial(turn = 0, boundary = -1) {
   return { turn, boundary, last: null, calls: [], results: [], checkpoints: [], pending: null,
-    failures: 0, lastFailureStep: null, stopCorrections: 0, silentSteps: [], reminderSent: false, resume: null, lastSummarySeq: -1 }
+    failures: 0, lastFailureStep: null, stopCorrections: 0, silentSteps: [], reminderSent: false, resume: null, lastSummarySeq: -1,
+    invalidFinal: false, answerCorrections: 0 }
+}
+
+function unusableAnswer(content) {
+  // Do not classify tool calls or non-text deliverables as missing answers.
+  if (content.some(block => block.type !== 'text' && block.type !== 'reasoning')) return false
+  const text = textOf(content).trim().normalize('NFKC')
+  // Only whole-response artifacts observed in failed turns qualify. Preserve
+  // ordinary HTML, explanations, code fences and legitimate short answers.
+  return !text || /^<\/\|{1,2}DSML\|{1,2}\s*invoke>\s*<\/\|{1,2}DSML\|{1,2}\s*calls>$/u.test(text) ||
+    /^<\/pre>\s*<\/assignment>$/u.test(text)
 }
 
 const progressDue = state => !state.pending && state.silentSteps.length >= MAX_SILENT_STEPS
@@ -127,6 +140,7 @@ function fold(state, event) {
   if (type === 'user/message') {
     if (data.source.kind === 'user') return initial(state.turn, seq)
     if (data.source.kind === SOURCE) {
+      if (data.source.trigger === 'answer') return { ...state, answerCorrections: state.answerCorrections + 1 }
       if (data.source.trigger === 'progress') return { ...state, reminderSent: true }
       if (data.source.trigger === 'resume') return state.resume
         ? { ...state, resume: { ...state.resume, reminded: true } } : state
@@ -147,6 +161,7 @@ function fold(state, event) {
     return {
       ...state,
       last: { seq, step: data.step, calls: content.filter(b => b.type === 'tool-call').map(b => ({ id: b.id, name: b.name })) },
+      invalidFinal: !data.interrupted && unusableAnswer(content),
       ...(satisfied ? { pending: null, failures: 0, lastFailureStep: null, silentSteps: [], reminderSent: false, lastSummarySeq: seq } : {}),
       ...(finalText ? { resume: null } : {}),
     }
@@ -219,7 +234,7 @@ function makeCheckpoint(args, state) {
 }
 
 export function installCheckpoints(ctx) {
-  ctx.sessionProjections.register({ key: KEY, stateVersion: 5, stateSchema, init: () => initial(), apply: fold })
+  ctx.sessionProjections.register({ key: KEY, stateVersion: 6, stateSchema, init: () => initial(), apply: fold })
   const stateOf = agent => ctx.sessionProjections.stateOf(agent.session, KEY)
   const visibility = new WeakMap()
   const denials = new Map()
@@ -297,7 +312,10 @@ export function installCheckpoints(ctx) {
     if (!exec.agent) return
     const state = stateOf(exec.agent)
     let reason, code = DENIAL_CODE
-    if (exec.name === TOOL && exec.parent) reason = `${MARKER} 检查点必须作为模型直接调用的独立工具，不能嵌入 run_code 或其他工具。`
+    if (state.answerCorrections > 0) {
+      reason = `[${ANSWER_CODE}] 本轮仅补写最终正文，禁止重新执行工具或登记检查点。请根据已有结果直接回答。`
+      code = ANSWER_CODE
+    } else if (exec.name === TOOL && exec.parent) reason = `${MARKER} 检查点必须作为模型直接调用的独立工具，不能嵌入 run_code 或其他工具。`
     else if (state.last?.calls.some(c => c.name === TOOL) && state.last.calls.length !== 1) {
       reason = `${MARKER} 检查点不能与任何其他工具在同一条助手消息中并列；本批执行已拦截。请下一条仅调用 ${TOOL}。`
     } else if (exec.name === TOOL && !state.last?.calls.some(c => c.id === exec.callId && c.name === TOOL)) {
@@ -326,6 +344,10 @@ export function installCheckpoints(ctx) {
     const denied = denials.get(exec.token)
     denials.delete(exec.token)
     if (!exec.agent) return
+    if (denied?.info.code === ANSWER_CODE) {
+      exec.agent.cancel({ kind: 'hook', reason: `[${ANSWER_CODE}] 补答时仍尝试调用工具，已停止本轮以避免重复操作；尚未生成有效正文。` })
+      return
+    }
     const state = stateOf(exec.agent)
     const duplicate = exec.name === TOOL && !result.isError && result.value.duplicate
     const failure = result.isError && (exec.name === TOOL || denied)
@@ -344,6 +366,17 @@ export function installCheckpoints(ctx) {
   ctx.on('agent/turn-stopping', ({ agent, signal }) => {
     if (signal.aborted) return
     const state = stateOf(agent)
+    if (!state.pending && !state.resume && state.invalidFinal) {
+      if (state.answerCorrections > 0) {
+        agent.cancel({ kind: 'hook', reason: `[${ANSWER_CODE}] 补答后仍未生成有效正文，已停止本轮。请重试或切换模型。` })
+        return
+      }
+      agent.steer(createUserMessage({
+        content: [{ type: 'text', text: `[${ANSWER_CODE}] 刚才的最终回复为空或只包含协议/闭合标签，尚未回答用户问题。请只根据已有信息补写一次可读的最终正文，不要重新执行工具、不要登记检查点，不输出控制标签、内部自我对话或草稿。若任务未完成，明确说明已完成部分、阻碍和影响，不得编造结果。` }],
+        source: { kind: SOURCE, form: 'notice', summary: '最终正文缺失，请根据已有信息直接补答一次。', trigger: 'answer' },
+      }))
+      return
+    }
     if (!state.pending) {
       if (!state.resume) return
       if (state.resume.reminded) {
