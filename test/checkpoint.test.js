@@ -141,6 +141,25 @@ test('public summaries preserve literal formulas and force separate rendered lin
   ].join('\\' + '\n'))
 })
 
+test('identifier underscores stay visible but emphasis cannot hide literal checkpoint characters', async t => {
+  const { ctx } = await runtime(t)
+  registerWork(ctx)
+  for (const identifier of ['STEP_ONE', 'step_1_结果', '变量_值']) {
+    const f = fixture(ctx, identifier)
+    await f.call('work')
+    await f.call('substep_checkpoint', { ...checkpointArgs, next_method: `检查 ${identifier}。` })
+    const displayed = `当前进度：已读取数值 42。\n下一步：检查 ${identifier}。\n目的：核验结果是否为 43。`
+    assert.equal((await f.call('work', {}, { text: displayed })).isError, false)
+  }
+  for (const formula of ['_结果_', '*结果*', '`结果`']) {
+    const f = fixture(ctx, formula)
+    await f.call('work')
+    await f.call('substep_checkpoint', { ...checkpointArgs, next_method: `检查 ${formula}。` })
+    const displayed = `当前进度：已读取数值 42。\n下一步：检查 ${formula}。\n目的：核验结果是否为 43。`
+    assert.equal((await f.call('work', {}, { text: displayed })).isError, true)
+  }
+})
+
 test('unrecorded evidence and empty or multiline fields cannot create a checkpoint', async t => {
   const { ctx } = await runtime(t)
   registerWork(ctx)

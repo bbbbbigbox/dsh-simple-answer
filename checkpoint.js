@@ -110,8 +110,11 @@ function matchSummary(text, expected) {
   const actual = summaryPattern.exec(text), reference = summaryPattern.exec(expected)
   if (!actual || !reference) return
   for (let index = 1; index <= 3; index++) {
+    // Intraword underscores stay literal in Markdown (e.g. STEP_ONE).
+    // Requiring escapes here incorrectly asks users to see the summary twice.
+    const markup = actual[index].replace(/(?<=[\p{L}\p{N}])_(?=[\p{L}\p{N}])/gu, '')
     // Unescaped emphasis/code markers can hide literal formula characters.
-    if (/(?<!\\)[*_`]/u.test(actual[index]) || !similarField(actual[index], reference[index])) return
+    if (/(?<!\\)[*_`]/u.test(markup) || !similarField(actual[index], reference[index])) return
   }
   if (incomplete(actual[1]) !== incomplete(reference[1])) return
   return { length: actual[0].length }
@@ -229,7 +232,11 @@ export function installCheckpoints(ctx) {
 
   ctx.on('system-prompt/assemble', async (_, context, next) => {
     const assembly = await next()
-    if (context.agent) visibility.set(context.agent, assembly.tools.some(tool => tool.name === TOOL))
+    if (context.agent) {
+      // Newer DSH adds tools only after this hook; use its admitted step set.
+      const tools = assembly.tools ?? (context.toolSet ? ctx.tools.schemas(context.agent, context.toolSet) : [])
+      visibility.set(context.agent, tools.some(tool => tool.name === TOOL))
+    }
     return assembly
   })
 

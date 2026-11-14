@@ -100,6 +100,25 @@ test('a streamed soft-line summary is shown once without a correction or blocked
   assert.equal(events.at(-1).data.reason.kind, 'completed')
 })
 
+test('a streamed identifier with literal underscores does not force a repeated summary', async t => {
+  const args = { ...checkpointArgs,
+    previous_result: '三步打印均已成功输出STEP_ONE至STEP_THREE。',
+    next_method: '执行 printf STEP_FOUR。', next_purpose: '验证检查点后继续。',
+  }
+  const displayed = '当前进度：三步打印均已成功输出STEP_ONE至STEP_THREE。\n下一步：执行 printf STEP_FOUR。\n目的：验证检查点后继续。'
+  const { events, order } = await run(t, [
+    [tool('work')], [tool('substep_checkpoint', args)],
+    [text(displayed), tool('work')], [text('已完成验证。')],
+    [text(displayed), tool('work')], [text('已完成验证。')],
+  ])
+  assert.equal(order.filter(value => value === 'body:work').length, 2)
+  assert.equal(events.filter(e => e.type === 'tool/result' && e.data.message.isError).length, 0)
+  assert.equal(events.filter(e => e.type === 'user/message' && e.data.source.kind === 'dsh-concise-replies').length, 0)
+  assert.equal(events.filter(e => e.type === 'assistant/message' &&
+    e.data.message.content.some(b => b.type === 'text' && b.text === displayed)).length, 1)
+  assert.equal(events.at(-1).data.reason.kind, 'completed')
+})
+
 test('an oversized checkpoint can be compressed before its only public summary', async t => {
   const draft = { ...checkpointArgs, previous_result: '已读取数值42，但此处不应逐项重复原始输出和全部操作经过。'.repeat(3) }
   const { events } = await run(t, [
