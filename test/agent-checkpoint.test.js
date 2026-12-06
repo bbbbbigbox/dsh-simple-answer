@@ -134,38 +134,39 @@ test('an oversized checkpoint can be compressed before its only public summary',
   assert.equal(events.at(-1).data.reason.kind, 'completed')
 })
 
-test('real scheduler blocks a parallel checkpoint batch and can recover', async t => {
+test('a parallel checkpoint is skipped while the ordinary tool runs once', async t => {
   let executed = 0
   const { events } = await run(t, [
     [tool('work')], [tool('work'), tool('substep_checkpoint', checkpointArgs)],
-    [tool('substep_checkpoint', checkpointArgs)], [text(summary), tool('work')], [text('完成。')],
+    [text('完成。')],
   ], () => executed++)
   assert.equal(executed, 2)
-  assert.equal(events.filter(e => e.type === 'tool/result' && e.data.message.isError).length, 2)
+  assert.equal(events.filter(e => e.type === 'tool/result' && e.data.message.isError).length, 1)
+  assert.equal(events.at(-1).data.reason.kind, 'completed')
 })
 
-test('text-only omission receives one correction and then stops', async t => {
+test('a final answer skips an unpublished checkpoint and ends immediately', async t => {
   const { events, requests } = await run(t, [
     [tool('work')], [tool('substep_checkpoint', checkpointArgs)],
-    [text('跳过总结。')], [text('再次跳过。')],
+    [text('已完成核对，结果为 42。')], [text('这是多余的一轮。')],
   ])
-  assert.equal(requests.length, 4)
-  assert.equal(events.filter(e => e.type === 'user/message' && e.data.source.kind === 'dsh-concise-replies').length, 1)
-  assert.equal(events.at(-1).data.reason.kind, 'aborted')
-  assert.equal(events.at(-1).data.reason.reason.kind, 'hook')
+  assert.equal(events.at(-1).data.reason.kind, 'completed')
+  assert.equal(requests.length, 3)
+  assert.equal(events.filter(e => e.type === 'user/message' && e.data.source.kind === 'dsh-concise-replies').length, 0)
 })
 
-test('a reasoning block cannot substitute for the public summary', async t => {
-  let executed = 0
-  await run(t, [
+test('a reasoning block leaves the optional public summary available', async t => {
+  const { events } = await run(t, [
     [tool('work')], [tool('substep_checkpoint', checkpointArgs)],
-    [{ type: 'reasoning', text: summary }, tool('work')],
+    [{ type: 'reasoning', text: summary }, tool('substep_checkpoint', checkpointArgs)],
     [text(summary), tool('work')], [text('完成。')],
-  ], () => executed++)
-  assert.equal(executed, 2)
+  ])
+  const repeated = events.find(e => e.type === 'tool/result' && e.data.step === 3)
+  assert.equal(repeated.data.message.isError, false)
+  assert.ok(repeated.data.message.content[0].text.includes(summary))
 })
 
-test('a summary completed after tool streaming starts cannot unlock execution', async t => {
+test('a summary completed after tool streaming starts leaves work running and the reminder quiet', async t => {
   let executed = 0
   const c = tool('work')
   const { events } = await run(t, [
@@ -180,33 +181,43 @@ test('a summary completed after tool streaming starts cannot unlock execution', 
       yield { type: 'block-end', index: 1, block: c }
       yield { type: 'finish', reason: { kind: 'tool-calls' } }
     },
-    [text(summary)], [text('本次验证已结束，不执行后续命令。')],
+    [tool('work')], [tool('work')], [text('本次验证已结束。')],
   ], () => executed++)
-  assert.equal(executed, 1)
-  assert.equal(events.filter(e => e.type === 'tool/result' && e.data.message.isError).length, 1)
+  assert.equal(executed, 4)
+  assert.equal(events.filter(e => e.type === 'tool/result' && e.data.message.isError).length, 0)
+  assert.equal(events.filter(e => e.type === 'user/message' && e.data.source.trigger === 'progress').length, 0)
 })
 
-test('reused provider call IDs across steps cannot bypass the pending gate', async t => {
-  let executed = 0
+test('reused provider call IDs across steps preserve the evidence of the checkpoint', async t => {
   const first = { ...tool('work'), id: 'reused-id' }
   const checkpoint = { ...tool('substep_checkpoint', checkpointArgs), id: 'reused-id' }
   const { events } = await run(t, [
-    [first], [checkpoint], [tool('work')], [text(summary)], [text('本次验证已结束，不执行后续命令。')],
-  ], () => executed++)
-  assert.equal(executed, 1)
-  assert.equal(events.filter(e => e.type === 'tool/result' && e.data.message.isError).length, 1)
+    [first], [checkpoint], [text(summary), tool('work')], [text('本次验证已结束。')],
+  ])
+  const results = events.filter(e => e.type === 'tool/result')
+  assert.equal(results.length, 3)
+  assert.ok(results.every(e => !e.data.message.isError))
+  assert.deepEqual(results[1].data.meta.evidence_seqs, [results[0].seq])
+  assert.equal(events.at(-1).data.reason.kind, 'completed')
 })
 
-test('real AgentLoop stops after three blocked attempts without executing more work', async t => {
+test('repeated evidence errors leave the task running until its final answer', async t => {
   let executed = 0
+  const badEvidence = { ...checkpointArgs, evidence: [{ tool_name: 'work', excerpt: 'read: 43' }] }
+  const answer = '已完成，结果为 42。'
   const { events, requests } = await run(t, [
-    [tool('work')], [tool('substep_checkpoint', checkpointArgs)],
     [tool('work')], [tool('work')], [tool('work')],
+    [{ type: 'reasoning', text: '继续核对结果。'.repeat(1500) }, tool('work')],
+    [tool('substep_checkpoint', badEvidence)], [tool('substep_checkpoint', badEvidence)],
+    [tool('substep_checkpoint', badEvidence)], [tool('work')], [text(answer)],
   ], () => executed++)
-  assert.equal(executed, 1)
-  assert.equal(requests.length, 5)
-  assert.equal(events.at(-1).data.reason.kind, 'aborted')
-  assert.equal(events.at(-1).data.reason.reason.kind, 'hook')
+  assert.equal(events.at(-1).data.reason.kind, 'completed')
+  assert.equal(executed, 5)
+  assert.equal(requests.length, 9)
+  const failures = events.filter(e => e.type === 'tool/result' && e.data.message.isError)
+  assert.equal(failures.length, 3)
+  for (const failure of failures) assert.match(failure.data.message.content[0].text, /找不到 work 的结果依据/)
+  assert.deepEqual(events.findLast(e => e.type === 'assistant/message').data.message.content, [text(answer)])
 })
 
 test('real AgentLoop requests a checkpoint proactively when the model omitted it', async t => {
@@ -224,17 +235,19 @@ test('real AgentLoop requests a checkpoint proactively when the model omitted it
   assert.ok(order.indexOf(`text:${summary}`) < fourthBody)
 })
 
-test('ignoring the proactive reminder still blocks the fourth tool step', async t => {
+test('ignoring the proactive reminder allows work to continue without repeated notices', async t => {
   let executed = 0
   const { events } = await run(t, [
-    [tool('work')], [tool('work')], [tool('work')], [tool('work')],
-    [tool('substep_checkpoint', checkpointArgs)], [text(summary), tool('work')], [text('完成。')],
+    [tool('work')], [tool('work')], [tool('work')], [tool('work')], [tool('work')],
+    [text('完成。')],
   ], () => executed++)
-  assert.equal(executed, 4)
-  assert.equal(events.filter(e => e.type === 'tool/result' && e.data.message.isError).length, 1)
+  assert.equal(executed, 5)
+  assert.equal(events.filter(e => e.type === 'tool/result' && e.data.message.isError).length, 0)
+  assert.equal(events.filter(e => e.type === 'user/message' && e.data.source.trigger === 'progress').length, 1)
+  assert.equal(events.at(-1).data.reason.kind, 'completed')
 })
 
-test('the real scheduler drains the third batch before requiring its progress summary', async t => {
+test('the real scheduler finishes the third batch before the optional reminder', async t => {
   let executed = 0
   const { events } = await run(t, [
     [tool('work')], [tool('work')], [tool('work'), tool('work')],
@@ -242,6 +255,10 @@ test('the real scheduler drains the third batch before requiring its progress su
   ], () => executed++)
   assert.equal(executed, 5)
   assert.equal(events.filter(e => e.type === 'tool/result' && e.data.message.isError).length, 0)
+  const notice = events.find(e => e.type === 'user/message' && e.data.source.trigger === 'progress')
+  const thirdBatch = events.filter(e => e.type === 'tool/result' && e.data.step === 3)
+  assert.equal(thirdBatch.length, 2)
+  assert.ok(thirdBatch.every(e => e.seq < notice.seq))
 })
 
 test('a short task can finish directly without a checkpoint reminder', async t => {
@@ -268,6 +285,16 @@ test('an empty or reasoning-only final response receives one answer repair', asy
     assert.equal(events.filter(e => e.type === 'user/message' && e.data.source.trigger === 'answer').length, 1)
     assert.equal(events.at(-1).data.reason.kind, 'completed')
   }
+})
+
+test('an unpublished checkpoint does not intercept empty answer repair', async t => {
+  const { events, requests } = await run(t, [
+    [tool('work')], [tool('substep_checkpoint', checkpointArgs)],
+    [{ type: 'reasoning', text: '结束前的思考。' }], [text('结果为 42。')],
+  ])
+  assert.equal(events.at(-1).data.reason.kind, 'completed')
+  assert.equal(requests.length, 4)
+  assert.equal(events.filter(e => e.type === 'user/message' && e.data.source.trigger === 'answer').length, 1)
 })
 
 test('an answer repair that remains unusable stops visibly instead of looping', async t => {
@@ -313,24 +340,25 @@ test('hiding checkpoints during work prevents an unreachable proactive request',
   assert.ok(!requests[3].messages.some(m => m.source?.kind === 'dsh-concise-replies' && m.source?.trigger === 'progress'))
 })
 
-test('after a blocked execution, correcting only the summary resumes the original work once', async t => {
+test('skipping a registered summary executes the next tool exactly once and answers', async t => {
   let executed = 0
   const { requests, events } = await run(t, [
     [tool('work')], [tool('substep_checkpoint', checkpointArgs)], [tool('work')],
-    [text(summary)], [tool('work')], [text('完成。')],
+    [text('完成。')],
   ], () => executed++)
   assert.equal(executed, 2)
-  assert.equal(requests.length, 6)
-  assert.equal(events.filter(e => e.type === 'user/message' && e.data.source.trigger === 'resume').length, 1)
+  assert.equal(requests.length, 4)
+  assert.equal(events.filter(e => e.type === 'user/message' && e.data.source.kind === 'dsh-concise-replies').length, 0)
+  assert.equal(events.at(-1).data.reason.kind, 'completed')
 })
 
 test('a completed text answer after the summary does not trigger extra work', async t => {
   const { requests, events } = await run(t, [
-    [tool('work')], [tool('substep_checkpoint', checkpointArgs)], [tool('work')],
-    [text(summary + '\n\n任务已结束，无须执行后续命令。')],
+    [tool('work')], [tool('substep_checkpoint', checkpointArgs)], [text(summary), tool('work')],
+    [text('任务已结束，无须执行后续命令。')],
   ])
   assert.equal(requests.length, 4)
-  assert.equal(events.filter(e => e.type === 'user/message' && e.data.source.trigger === 'resume').length, 0)
+  assert.equal(events.filter(e => e.type === 'user/message' && e.data.source.kind === 'dsh-concise-replies').length, 0)
 })
 
 test('a standalone summary without blocked execution intent may end normally', async t => {
@@ -338,12 +366,11 @@ test('a standalone summary without blocked execution intent may end normally', a
   assert.equal(requests.length, 3)
 })
 
-test('resume notification is bounded if the model only repeats the summary', async t => {
-  const { requests, events } = await run(t, [
-    [tool('work')], [tool('substep_checkpoint', checkpointArgs)], [tool('work')],
-    [text(summary)], [text(summary)],
+test('a displayed summary lets a later quiet stretch receive its own reminder', async t => {
+  const { events } = await run(t, [
+    [tool('work')], [tool('work')], [tool('work')], [tool('substep_checkpoint', checkpointArgs)],
+    [text(summary), tool('work')], [tool('work')], [tool('work')], [text('完成。')],
   ])
-  assert.equal(requests.length, 5)
-  assert.equal(events.filter(e => e.type === 'user/message' && e.data.source.trigger === 'resume').length, 1)
-  assert.equal(events.at(-1).data.reason.kind, 'aborted')
+  assert.equal(events.filter(e => e.type === 'user/message' && e.data.source.trigger === 'progress').length, 2)
+  assert.equal(events.at(-1).data.reason.kind, 'completed')
 })

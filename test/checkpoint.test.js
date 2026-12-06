@@ -4,6 +4,8 @@ import { createToolResultMessage } from '@deepseek-ai/dsh-llm'
 import * as plugin from '../index.js'
 import { runtime, fixture, registerWork, checkpointArgs, summary } from './helpers.js'
 
+const checkpointState = (ctx, { session }) => ctx.sessionProjections.stateOf(session, 'dsh-concise-replies:checkpoints')
+
 test('checkpoint returns a grounded three-line summary and stable duplicate identity', async t => {
   const { ctx } = await runtime(t)
   registerWork(ctx)
@@ -38,11 +40,12 @@ test('legacy public labels still satisfy a pending checkpoint after upgrading', 
     await f.call('work')
     await f.call('substep_checkpoint', checkpointArgs)
     const legacy = summary.replace('当前进度', previous).replace('下一步', '下一小步')
-    assert.equal((await f.call('work', {}, { text: legacy })).isError, false)
+    f.assistant([{ type: 'text', text: legacy }])
+    assert.equal(checkpointState(ctx, f).pending, null)
   }
 })
 
-test('a declared final response returns no public summary and creates no pending gate', async t => {
+test('a declared final response returns no public summary or pending checkpoint', async t => {
   const { ctx } = await runtime(t)
   registerWork(ctx)
   for (const next_method of ['不再补测，直接汇总安装与用法。', '直接给出最终结论。', '无需额外工具，回复用户。',
@@ -56,7 +59,7 @@ test('a declared final response returns no public summary and creates no pending
     assert.equal(result.value.summary_required, false)
     assert.doesNotMatch(result.content[0].text, /当前进度：|上一小步：|下一步：/)
     assert.match(result.content[0].text, /直接.*最终/)
-    assert.equal(ctx.sessionProjections.stateOf(f.session, 'dsh-concise-replies:checkpoints').pending, null)
+    assert.equal(checkpointState(ctx, f).pending, null)
   }
 })
 
@@ -76,11 +79,11 @@ test('real follow-up work is not mistaken for delivering the final response', as
     assert.equal(result.isError, false)
     assert.equal(result.value.summary_required, true)
     assert.notEqual(result.value.final_response, true)
-    assert.equal((await f.call('work')).isError, true)
+    assert.equal(checkpointState(ctx, f).pending.checkpoint_id, result.value.checkpoint_id)
   }
 })
 
-test('final-response registration clears an unused pending gate and stays bounded on repeats', async t => {
+test('final-response registration clears an unused checkpoint without canceling repeated calls', async t => {
   const { ctx } = await runtime(t)
   registerWork(ctx)
   const f = fixture(ctx)
@@ -88,12 +91,12 @@ test('final-response registration clears an unused pending gate and stays bounde
   await f.call('substep_checkpoint', checkpointArgs)
   const args = { ...checkpointArgs, next_method: '直接给出最终结果。', next_purpose: '回答用户。' }
   assert.equal((await f.call('substep_checkpoint', args)).value.final_response, true)
-  assert.equal(ctx.sessionProjections.stateOf(f.session, 'dsh-concise-replies:checkpoints').pending, null)
-  for (let i = 0; i < 3; i++) await f.call('substep_checkpoint', args)
-  assert.equal(f.canceled.length, 1)
+  assert.equal(checkpointState(ctx, f).pending, null)
+  for (let i = 0; i < 3; i++) assert.equal((await f.call('substep_checkpoint', args)).value.final_response, true)
+  assert.equal(f.canceled.length, 0)
 })
 
-test('retrying a legacy final-response checkpoint clears its old pending gate after reload', async t => {
+test('retrying a legacy final-response checkpoint clears it after reload', async t => {
   const { ctx, fiber } = await runtime(t)
   registerWork(ctx)
   const f = fixture(ctx)
@@ -108,13 +111,11 @@ test('retrying a legacy final-response checkpoint clears its old pending gate af
   }, { surfaceOp: 'append' })
   await fiber.dispose()
   await ctx.plugin(plugin)
-  assert.match(ctx.sessionProjections.stateOf(f.session, 'dsh-concise-replies:checkpoints').pending.summary, /^上一小步/)
+  assert.match(checkpointState(ctx, f).pending.summary, /^上一小步/)
   const repeated = await f.call('substep_checkpoint', args)
   assert.equal(repeated.value.duplicate, true)
   assert.equal(repeated.value.final_response, true)
-  assert.equal(ctx.sessionProjections.stateOf(f.session, 'dsh-concise-replies:checkpoints').pending, null)
-  for (let i = 0; i < 2; i++) await f.call('substep_checkpoint', args)
-  assert.equal(f.canceled.length, 1)
+  assert.equal(checkpointState(ctx, f).pending, null)
 })
 
 test('equivalent short and expanded incomplete wording do not force a repeated summary', async t => {
@@ -124,7 +125,8 @@ test('equivalent short and expanded incomplete wording do not force a repeated s
   await f.call('work')
   await f.call('substep_checkpoint', { ...checkpointArgs, previous_result: '目录已列出但用法未读。' })
   const displayed = summary.replace('已读取数值 42。', '目录已列出，但用法尚未读取。')
-  assert.equal((await f.call('work', {}, { text: displayed })).isError, false)
+  f.assistant([{ type: 'text', text: displayed }])
+  assert.equal(checkpointState(ctx, f).pending, null)
 })
 
 test('public summaries preserve literal formulas and force separate rendered lines', async t => {
@@ -149,14 +151,16 @@ test('identifier underscores stay visible but emphasis cannot hide literal check
     await f.call('work')
     await f.call('substep_checkpoint', { ...checkpointArgs, next_method: `检查 ${identifier}。` })
     const displayed = `当前进度：已读取数值 42。\n下一步：检查 ${identifier}。\n目的：核验结果是否为 43。`
-    assert.equal((await f.call('work', {}, { text: displayed })).isError, false)
+    f.assistant([{ type: 'text', text: displayed }])
+    assert.equal(checkpointState(ctx, f).pending, null)
   }
   for (const formula of ['_结果_', '*结果*', '`结果`']) {
     const f = fixture(ctx, formula)
     await f.call('work')
     await f.call('substep_checkpoint', { ...checkpointArgs, next_method: `检查 ${formula}。` })
     const displayed = `当前进度：已读取数值 42。\n下一步：检查 ${formula}。\n目的：核验结果是否为 43。`
-    assert.equal((await f.call('work', {}, { text: displayed })).isError, true)
+    f.assistant([{ type: 'text', text: displayed }])
+    assert.ok(checkpointState(ctx, f).pending)
   }
 })
 
@@ -177,20 +181,18 @@ test('unrecorded evidence and empty or multiline fields cannot create a checkpoi
   }
 })
 
-test('pending checkpoint blocks work until a later ordinary assistant summary', async t => {
+test('ordinary work skips an unpublished checkpoint', async t => {
   const { ctx } = await runtime(t)
   let executed = 0
   registerWork(ctx, async () => { executed++; return 'read: 42' })
   const f = fixture(ctx)
   await f.call('work')
   await f.call('substep_checkpoint', checkpointArgs)
-  const denied = await f.call('work')
-  assert.equal(denied.isError, true)
-  assert.equal(executed, 1)
-  assert.match(denied.content[0].text, /当前进度/)
-  const allowed = await f.call('work', {}, { text: summary })
-  assert.equal(allowed.isError, false)
+  assert.ok(checkpointState(ctx, f).pending)
+  assert.equal((await f.call('work')).isError, false)
   assert.equal(executed, 2)
+  assert.equal(checkpointState(ctx, f).pending, null)
+  assert.equal(checkpointState(ctx, f).reminderSent, true)
 })
 
 test('ordinary LF and CRLF line breaks satisfy an already displayed summary', async t => {
@@ -218,8 +220,9 @@ test('oversized fields are rejected before publishing instead of truncated', asy
       const result = await f.call('substep_checkpoint', { ...checkpointArgs, [field]: character.repeat(limit + 1) })
       assert.equal(result.isError, true)
       assert.match(result.content[0].text, new RegExp(`${field}.*${limit}`))
-      assert.match(result.content[0].text, /压缩/)
-      assert.equal((await f.call('work')).isError, false, 'invalid arguments must not open a pending summary gate')
+      assert.match(result.content[0].text, /本次检查点已跳过/)
+      assert.equal(checkpointState(ctx, f).pending, null)
+      assert.equal((await f.call('work')).isError, false)
     }
   }
 })
@@ -236,7 +239,7 @@ test('field length limits count Unicode characters rather than UTF-16 units', as
   assert.equal([...result.value.summary.replaceAll('\\\n', '\n')].length, 110)
 })
 
-test('a checkpoint batched with work blocks both calls regardless of their order', async t => {
+test('a checkpoint batched with work skips only the checkpoint in either order', async t => {
   const { ctx } = await runtime(t)
   let executed = 0
   registerWork(ctx, async () => { executed++; return 'read: 42' })
@@ -244,33 +247,34 @@ test('a checkpoint batched with work blocks both calls regardless of their order
   await f.call('work')
   const sibling = { type: 'tool-call', id: 'sibling', name: 'work', arguments: '{}' }
   assert.equal((await f.call('substep_checkpoint', checkpointArgs, { siblings: [sibling] })).isError, true)
-  assert.equal((await f.execute('sibling', 'work', {})).isError, true)
-  assert.equal(executed, 1)
+  assert.equal((await f.execute('sibling', 'work', {})).isError, false)
+  assert.equal(executed, 2)
 
   const g = fixture(ctx, 'work-first')
   await g.call('work')
   const checkpoint = { type: 'tool-call', id: 'later-checkpoint', name: 'substep_checkpoint', arguments: JSON.stringify(checkpointArgs) }
-  assert.equal((await g.call('work', {}, { siblings: [checkpoint] })).isError, true)
+  assert.equal((await g.call('work', {}, { siblings: [checkpoint] })).isError, false)
   assert.equal((await g.execute('later-checkpoint', 'substep_checkpoint', checkpointArgs)).isError, true)
-  assert.equal(executed, 2)
+  assert.equal(executed, 4)
 })
 
-test('wrong, late or interrupted summaries do not unlock the next stage', async t => {
+test('wrong or interrupted summaries do not count as displayed', async t => {
   const { ctx } = await runtime(t)
   registerWork(ctx)
-  for (const [id, options] of [
-    ['wrong', { text: summary.replace('42', '41') }],
-    ['late', { text: summary, lateText: true }],
-    ['interrupted', { text: summary, interrupted: true }],
+  for (const [id, text, interrupted] of [
+    ['wrong', summary.replace('42', '41'), false],
+    ['interrupted', summary, true],
   ]) {
     const f = fixture(ctx, id)
     await f.call('work')
     await f.call('substep_checkpoint', checkpointArgs)
-    assert.equal((await f.call('work', {}, options)).isError, true)
+    f.assistant([{ type: 'text', text }], interrupted)
+    assert.ok(checkpointState(ctx, f).pending)
+    assert.equal((await f.call('work')).isError, false)
   }
 })
 
-test('a duplicate after the summary does not open a second gate', async t => {
+test('a duplicate after display does not offer the summary again', async t => {
   const { ctx } = await runtime(t)
   registerWork(ctx)
   const f = fixture(ctx)
@@ -280,11 +284,11 @@ test('a duplicate after the summary does not open a second gate', async t => {
   const duplicate = await f.call('substep_checkpoint', checkpointArgs)
   assert.equal(duplicate.value.duplicate, true)
   assert.equal(duplicate.value.summary_required, false)
-  assert.doesNotMatch(duplicate.content[0].text, /先原样输出/)
+  assert.ok(!duplicate.content[0].text.includes(summary))
   assert.equal((await f.call('work')).isError, false)
 })
 
-test('repeated duplicates are bounded even though their identity stays stable', async t => {
+test('repeated duplicate checkpoints retain their identity and leave the turn active', async t => {
   const { ctx } = await runtime(t)
   registerWork(ctx)
   for (const completed of [false, true]) {
@@ -296,11 +300,12 @@ test('repeated duplicates are bounded even though their identity stays stable', 
       const duplicate = await f.call('substep_checkpoint', checkpointArgs)
       assert.equal(duplicate.value.checkpoint_id, first.value.checkpoint_id)
     }
-    assert.equal(f.canceled.length, 1)
+    assert.equal(f.canceled.length, 0)
+    assert.equal((await f.call('work')).isError, false)
   }
 })
 
-test('rewriting error display cannot erase the checkpoint retry budget', async t => {
+test('a rewritten checkpoint error leaves ordinary work available', async t => {
   const { ctx } = await runtime(t)
   registerWork(ctx)
   ctx.on('tools/post-execute', async (_, result, next) => result.isError
@@ -308,12 +313,15 @@ test('rewriting error display cannot erase the checkpoint retry budget', async t
     : next())
   const f = fixture(ctx)
   await f.call('work')
-  await f.call('substep_checkpoint', checkpointArgs)
-  for (let i = 0; i < 3; i++) assert.equal((await f.call('work')).isError, true)
-  assert.equal(f.canceled.length, 1)
+  const skipped = await f.call('substep_checkpoint', { ...checkpointArgs, evidence: [] })
+  assert.equal(skipped.isError, true)
+  assert.equal(skipped.content[0].text, '错误显示经过包装。')
+  assert.equal(checkpointState(ctx, f).reminderSent, true)
+  assert.equal((await f.call('work')).isError, false)
+  assert.equal(f.canceled.length, 0)
 })
 
-test('recorded nested checkpoint denials also consume the retry budget', async t => {
+test('recorded nested checkpoint denials leave the parent work and turn active', async t => {
   const { ctx } = await runtime(t)
   let f
   registerWork(ctx, async (_, exec) => {
@@ -331,11 +339,11 @@ test('recorded nested checkpoint denials also consume the retry budget', async t
     return 'read: 42'
   })
   f = fixture(ctx)
-  await f.call('work')
-  assert.equal(f.canceled.length, 1)
+  assert.equal((await f.call('work')).isError, false)
+  assert.equal(f.canceled.length, 0)
 })
 
-test('a user change or new turn clears old gates and old evidence', async t => {
+test('a user change or new turn clears old checkpoints and evidence', async t => {
   const { ctx } = await runtime(t)
   registerWork(ctx)
   for (const kind of ['steering', 'turn']) {
@@ -357,21 +365,26 @@ test('plugin reload reconstructs a pending checkpoint without leaking into anoth
   const checkpoint = await f.call('substep_checkpoint', checkpointArgs)
   await fiber.dispose()
   await ctx.plugin(plugin)
-  assert.equal((await f.call('work')).isError, true)
+  assert.equal(checkpointState(ctx, f).pending.checkpoint_id, checkpoint.value.checkpoint_id)
   const g = fixture(ctx, 'independent')
+  assert.equal(checkpointState(ctx, g).pending, null)
   assert.equal((await g.call('work')).isError, false)
   assert.equal((await f.call('substep_checkpoint', checkpointArgs)).value.checkpoint_id, checkpoint.value.checkpoint_id)
-  assert.equal((await f.call('work', {}, { text: summary })).isError, false)
+  assert.equal((await f.call('work')).isError, false)
+  assert.equal(checkpointState(ctx, f).pending, null)
 })
 
-test('repeated invalid checkpoint attempts cancel rather than loop forever', async t => {
+test('repeated invalid checkpoints advise skipping and leave the turn active', async t => {
   const { ctx } = await runtime(t)
   registerWork(ctx)
   const f = fixture(ctx)
   await f.call('work')
-  for (let i = 0; i < 3; i++) await f.call('substep_checkpoint', { ...checkpointArgs, evidence: [] })
-  assert.equal(f.canceled.length, 1)
-  assert.equal(f.canceled[0].kind, 'hook')
+  for (let i = 0; i < 3; i++) {
+    const skipped = await f.call('substep_checkpoint', { ...checkpointArgs, evidence: [] })
+    assert.equal(skipped.isError, true)
+    assert.match(skipped.content[0].text, /继续原任务/)
+  }
+  assert.equal(f.canceled.length, 0)
 })
 
 test('failed tool output can ground an explicitly incomplete result', async t => {
@@ -386,47 +399,43 @@ test('failed tool output can ground an explicitly incomplete result', async t =>
   assert.match(result.value.summary, /读取失败/)
 })
 
-test('a later allow policy cannot override the checkpoint gate', async t => {
+test('a later allow policy still skips a parallel checkpoint and admits ordinary work', async t => {
   const { ctx } = await runtime(t)
   registerWork(ctx)
   ctx.on('tools/pre-execute', async () => ({ kind: 'allow' }))
   const f = fixture(ctx)
   await f.call('work')
-  await f.call('substep_checkpoint', checkpointArgs)
-  assert.equal((await f.call('work')).isError, true)
+  const sibling = { type: 'tool-call', id: 'allowed-work', name: 'work', arguments: '{}' }
+  assert.equal((await f.call('substep_checkpoint', checkpointArgs, { siblings: [sibling] })).isError, true)
+  assert.equal((await f.execute(sibling.id, 'work', {})).isError, false)
 })
 
-test('omitting checkpoints cannot leave more than three tool steps silent', async t => {
+test('ordinary work can continue after three silent steps and report when useful', async t => {
   const { ctx } = await runtime(t)
   let executed = 0
   registerWork(ctx, async () => { executed++; return 'read: 42' })
   const f = fixture(ctx)
-  for (let i = 0; i < 3; i++) assert.equal((await f.call('work')).isError, false)
-  assert.equal((await f.call('work')).isError, true)
-  assert.equal(executed, 3)
+  for (let i = 0; i < 4; i++) assert.equal((await f.call('work')).isError, false)
+  assert.equal(executed, 4)
   assert.equal((await f.call('substep_checkpoint', checkpointArgs)).isError, false)
   assert.equal((await f.call('work', {}, { text: summary })).isError, false)
-  assert.equal(executed, 4)
+  assert.equal(executed, 5)
 })
 
-test('parallel calls count as one silent tool step and one failed correction attempt', async t => {
+test('parallel calls count as one step for the progress reminder', async t => {
   const { ctx } = await runtime(t)
   registerWork(ctx)
   const f = fixture(ctx)
   const siblings = [1, 2].map(n => ({ type: 'tool-call', id: `parallel-${n}`, name: 'work', arguments: '{}' }))
   assert.equal((await f.call('work', {}, { siblings })).isError, false)
   for (const c of siblings) assert.equal((await f.execute(c.id, 'work', {})).isError, false)
+  assert.deepEqual(checkpointState(ctx, f).silentSteps, [1])
   assert.equal((await f.call('work')).isError, false)
   assert.equal((await f.call('work')).isError, false)
-  const blocked = [1, 2].map(n => ({ type: 'tool-call', id: `blocked-${n}`, name: 'work', arguments: '{}' }))
-  assert.equal((await f.call('work', {}, { siblings: blocked })).isError, true)
-  for (const c of blocked) assert.equal((await f.execute(c.id, 'work', {})).isError, true)
-  assert.equal(f.canceled.length, 0)
-  assert.equal((await f.call('substep_checkpoint', checkpointArgs)).isError, false)
-  assert.equal((await f.call('work', {}, { text: summary })).isError, false)
+  assert.deepEqual(checkpointState(ctx, f).silentSteps, [1, 2, 3])
 })
 
-test('the third tool batch finishes before the fallback blocks a later step', async t => {
+test('the last result in the third tool batch is available as evidence', async t => {
   const { ctx } = await runtime(t)
   let executed = 0
   registerWork(ctx, async () => {
@@ -456,12 +465,13 @@ test('reload retains the silent-step fallback and new user input resets it', asy
   for (let i = 0; i < 3; i++) await f.call('work')
   await fiber.dispose()
   await ctx.plugin(plugin)
-  assert.equal((await f.call('work')).isError, true)
+  assert.deepEqual(checkpointState(ctx, f).silentSteps, [1, 2, 3])
   f.user('改做新任务')
+  assert.deepEqual(checkpointState(ctx, f).silentSteps, [])
   assert.equal((await f.call('work')).isError, false)
 })
 
-test('fallback does not demand a checkpoint hidden by agent tool restrictions', async t => {
+test('ordinary work continues while checkpoints are hidden by agent tool restrictions', async t => {
   const { ctx } = await runtime(t)
   registerWork(ctx)
   const f = fixture(ctx)
@@ -481,7 +491,7 @@ test('short or empty result text cannot deadlock the progress fallback', async t
   }
 })
 
-test('ordinary failures while checkpoints are hidden do not consume correction attempts', async t => {
+test('ordinary failures remain visible when checkpoints become available again', async t => {
   const { ctx } = await runtime(t)
   let count = 0, restore
   registerWork(ctx, async () => {
@@ -494,35 +504,41 @@ test('ordinary failures while checkpoints are hidden do not consume correction a
   } })
   for (let i = 0; i < 6; i++) await f.call('work')
   restore()
-  assert.equal((await f.call('work')).isError, true)
+  const failed = await f.call('work')
+  assert.equal(failed.isError, true)
+  assert.match(failed.content[0].text, /ordinary work failed/)
   assert.equal(f.canceled.length, 0)
 })
 
-test('a policy allow and display rewrite cannot bypass the live correction budget', async t => {
-  const { ctx } = await runtime(t)
-  registerWork(ctx)
-  ctx.on('tools/pre-execute', async () => ({ kind: 'allow' }))
-  ctx.on('tools/post-execute', async (_, result, next) => result.isError
-    ? { kind: 'accept', content: [{ type: 'text', text: 'wrapped error' }] }
-    : next())
-  const f = fixture(ctx)
-  await f.call('work')
-  await f.call('substep_checkpoint', checkpointArgs)
-  for (let i = 0; i < 3; i++) await f.call('work')
-  assert.equal(f.canceled.length, 1)
-})
-
-test('a valid public summary resets the live failure budget before a duplicate', async t => {
+test('replaying a legacy checkpoint denial does not collect it as work evidence', async t => {
   const { ctx } = await runtime(t)
   registerWork(ctx)
   const f = fixture(ctx)
   await f.call('work')
   await f.call('substep_checkpoint', checkpointArgs)
+  const call = { type: 'tool-call', id: 'legacy-blocked', name: 'work', arguments: '{}' }
+  const reason = 'Earlier work was blocked by the summary gate.'
+  f.assistant([call])
+  f.session.append('tool/call', { turn: 1, step: 3, callId: call.id, name: call.name, arguments: call.arguments })
+  f.session.append('tool/result', {
+    turn: 1, step: 3, error: { name: 'SubstepCheckpointError', code: 'SUBSTEP_SUMMARY_REQUIRED', reason },
+    message: createToolResultMessage({ callId: call.id, isError: true, content: [{ type: 'text', text: reason }] }),
+  }, { surfaceOp: 'append' })
+  const checkpoint = await f.call('substep_checkpoint', { ...checkpointArgs, evidence: [{ tool_name: 'work', excerpt: reason }] })
+  assert.equal(checkpoint.isError, true)
+  assert.equal((await f.call('work')).isError, false)
+})
+
+test('a new grounded checkpoint can replace an unpublished one', async t => {
+  const { ctx } = await runtime(t)
+  registerWork(ctx)
+  const f = fixture(ctx)
   await f.call('work')
-  await f.call('work')
-  f.assistant([{ type: 'text', text: summary }])
-  assert.equal((await f.call('substep_checkpoint', checkpointArgs)).isError, false)
-  assert.equal(f.canceled.length, 0)
+  const first = await f.call('substep_checkpoint', checkpointArgs)
+  const second = await f.call('substep_checkpoint', { ...checkpointArgs, next_method: '计算 42 加 2。' })
+  assert.equal(second.isError, false)
+  assert.notEqual(second.value.checkpoint_id, first.value.checkpoint_id)
+  assert.equal(checkpointState(ctx, f).pending.checkpoint_id, second.value.checkpoint_id)
 })
 
 test('minor punctuation and connective changes do not block a displayed summary', async t => {
@@ -536,7 +552,8 @@ test('minor punctuation and connective changes do not block a displayed summary'
     '当前进度：已确认一个 19 行 8 列的表格；遍历时报错而中断，因此尚未读到正文要求。',
     '下一步：计算 42 加 1。', '目的：核验结果是否为 43。',
   ].join('\\' + '\n')
-  assert.equal((await f.call('work', {}, { text: displayed })).isError, false)
+  f.assistant([{ type: 'text', text: displayed }])
+  assert.equal(checkpointState(ctx, f).pending, null)
 })
 
 test('a paraphrase cannot replace an incomplete result with a success claim', async t => {
@@ -546,5 +563,7 @@ test('a paraphrase cannot replace an incomplete result with a success claim', as
   await f.call('work')
   await f.call('substep_checkpoint', { ...checkpointArgs, previous_result: '读取文件失败，尚未确认配置。' })
   const misleading = ['当前进度：读取文件成功，已经确认配置。', '下一步：计算 42 加 1。', '目的：核验结果是否为 43。'].join('\\' + '\n')
-  assert.equal((await f.call('work', {}, { text: misleading })).isError, true)
+  f.assistant([{ type: 'text', text: misleading }])
+  assert.ok(checkpointState(ctx, f).pending)
+  assert.equal((await f.call('work')).isError, false)
 })
