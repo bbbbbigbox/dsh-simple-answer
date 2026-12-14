@@ -210,15 +210,14 @@ export function installCheckpoints(ctx) {
   const answerDenials = new Set()
   const checkpointRequest = `已连续完成 ${MAX_SILENT_STEPS} 个有结果的工具步骤。若即将转入新阶段，可引用已有工具结果，单独调用 substep_checkpoint 汇报进度。也可直接继续原任务，完成后直接给最终答复。`
   const plainProgressRequest = '可以根据已有结果简短汇报当前进度、下一步和目的，也可直接继续原任务。完成后直接给最终答复。'
-  const canCheckpoint = agent => ctx.tools.schemas(agent).some(tool => tool.name === TOOL) &&
-    (visibility.get(agent) ?? (agent.session.requestHeader()?.tools.some(tool => tool.name === TOOL) ?? true))
 
   ctx.on('system-prompt/assemble', async (_, context, next) => {
     const assembly = await next()
     if (context.agent) {
-      // Newer DSH adds tools only after this hook; use its admitted step set.
-      const tools = assembly.tools ?? (context.toolSet ? ctx.tools.schemas(context.agent, context.toolSet) : [])
-      visibility.set(context.agent, tools.some(tool => tool.name === TOOL))
+      // DSH 0.3 captures the step's tools before assembly and no longer exposes tools.schemas().
+      const tools = context.toolStep?.declarations ?? assembly.tools ??
+        (context.toolSet && ctx.tools.schemas?.(context.agent, context.toolSet))
+      visibility.set(context.agent, tools?.some(tool => tool.name === TOOL) ?? false)
     }
     return assembly
   })
@@ -228,7 +227,7 @@ export function installCheckpoints(ctx) {
     if (signal.aborted || decision.kind !== 'enter' || decision.messages.some(({ source }) =>
       source.kind === 'user' || (source.kind === SOURCE && source.trigger === 'answer'))) return decision
     const state = stateOf(agent)
-    if (!progressDue(state) || state.reminderSent || state.answerCorrections > 0 || !canCheckpoint(agent)) return decision
+    if (!progressDue(state) || state.reminderSent || state.answerCorrections > 0 || !visibility.get(agent)) return decision
     return { ...decision, messages: [...decision.messages, createUserMessage({
       content: [{ type: 'text', text: hasEvidence(state) ? checkpointRequest : plainProgressRequest }],
       source: { kind: SOURCE, form: 'notice', summary: '可在阶段切换时简短汇报进度。', trigger: 'progress' },
