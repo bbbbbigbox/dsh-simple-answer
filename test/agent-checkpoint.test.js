@@ -3,6 +3,7 @@ import test from 'node:test'
 import Agents from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import Llm, { LlmAdapter, createUserMessage } from '@deepseek-ai/dsh-llm'
+import { reportBeforeTools } from '../progress-report.js'
 import { runtime, registerWork, checkpointArgs, summary } from './helpers.js'
 
 const text = value => ({ type: 'text', text: value })
@@ -20,12 +21,12 @@ function* chunks(blocks) {
   yield { type: 'finish', reason: { kind: blocks.some(b => b.type === 'tool-call') ? 'tool-calls' : 'stop' } }
 }
 
-async function run(t, responses, onWork = () => {}) {
+async function run(t, responses, onWork = () => {}, reportResponses = []) {
   const { ctx } = await runtime(t)
   await ctx.plugin(Agents)
   await ctx.plugin(Llm)
   await ctx.plugin(AgentLoop, { agents: [], maxParallelToolCalls: 10 })
-  const events = [], order = [], requests = [], errors = []
+  const events = [], order = [], requests = [], reportRequests = [], errors = []
   ctx.on('session/event', (_, event) => { events.push(event); order.push(event.type) })
   ctx.on('agent/error', ({ error }) => errors.push(error))
   ctx.on('agent/assistant-stream', ({ frame }) => {
@@ -34,6 +35,12 @@ async function run(t, responses, onWork = () => {}) {
   registerWork(ctx, async (_, exec) => { order.push('body:work'); await onWork(exec); return 'read: 42' })
   class ScriptAdapter extends LlmAdapter {
     async *stream(request) {
+      if (request.messages.some(message => message.source?.trigger === 'generate-progress')) {
+        const report = reportResponses[reportRequests.length] ?? []
+        reportRequests.push(request)
+        yield* chunks(report)
+        return
+      }
       const response = responses[requests.length]
       requests.push(request)
       assert.ok(response, 'agent exceeded scripted response budget')
@@ -46,7 +53,7 @@ async function run(t, responses, onWork = () => {}) {
   handle.agent.followup(createUserMessage({ source: { kind: 'user' }, content: [text('读取数值，然后进入计算阶段')] }))
   await handle.agent.whenIdle()
   assert.deepEqual(errors, [])
-  return { events, order, requests }
+  return { events, order, requests, reportRequests }
 }
 
 test('real AgentLoop publishes the summary before the next tool body', async t => {
@@ -166,10 +173,10 @@ test('a reasoning block leaves the optional public summary available', async t =
   assert.ok(repeated.data.message.content[0].text.includes(summary))
 })
 
-test('a summary completed after tool streaming starts leaves work running and the reminder quiet', async t => {
+test('a summary completed after tool streaming starts leaves work running without a duplicate', async t => {
   let executed = 0
   const c = tool('work')
-  const { events } = await run(t, [
+  const { events, reportRequests } = await run(t, [
     [tool('work')], [tool('substep_checkpoint', checkpointArgs)],
     function* () {
       yield { type: 'block-start', index: 0, blockType: 'text' }
@@ -185,7 +192,8 @@ test('a summary completed after tool streaming starts leaves work running and th
   ], () => executed++)
   assert.equal(executed, 4)
   assert.equal(events.filter(e => e.type === 'tool/result' && e.data.message.isError).length, 0)
-  assert.equal(events.filter(e => e.type === 'user/message' && e.data.source.trigger === 'progress').length, 0)
+  assert.equal(reportRequests.length, 0)
+  assert.equal(events.filter(e => e.type === 'assistant/message' && e.data.message.content.some(b => b.text === summary)).length, 1)
 })
 
 test('reused provider call IDs across steps preserve the evidence of the checkpoint', async t => {
@@ -235,16 +243,59 @@ test('real AgentLoop requests a checkpoint proactively when the model omitted it
   assert.ok(order.indexOf(`text:${summary}`) < fourthBody)
 })
 
-test('ignoring the proactive reminder allows work to continue without repeated notices', async t => {
-  let executed = 0
-  const { events } = await run(t, [
-    [tool('work')], [tool('work')], [tool('work')], [tool('work')], [tool('work')],
-    [text('完成。')],
-  ], () => executed++)
-  assert.equal(executed, 5)
+test('an 18-step turn attempts progress before continuing and rearms after a bad report', async t => {
+  const calls = Array.from({ length: 18 }, () => [tool('work')])
+  const invalid = { ...checkpointArgs, evidence: [{ tool_name: 'work', excerpt: 'unrecorded evidence' }] }
+  const valid = index => [{ type: 'text', text: JSON.stringify({ ...checkpointArgs, previous_result: `已核对数值 42，共 ${index} 步。` }) }]
+  const { events, order, reportRequests } = await run(t, [...calls, [text('完成。')]], undefined, [
+    [text(JSON.stringify(invalid))], valid(6), valid(9), valid(12), valid(15),
+  ])
+  const workBodies = order.flatMap((value, index) => value === 'body:work' ? [index] : [])
+  assert.equal(workBodies.length, 18)
+  assert.equal(reportRequests.length, 5)
+  assert.ok(reportRequests.every(request => !request.tools?.length && request.maxTokens === 512))
+  const reportSteps = events.filter(e => e.type === 'assistant/message' &&
+    e.data.message.content.some(block => block.type === 'text' && block.text.startsWith('当前进度：'))).map(e => e.data.step)
+  assert.deepEqual(reportSteps, [7, 10, 13, 16])
+  const firstReport = order.findIndex(value => value.startsWith('text:当前进度：'))
+  assert.ok(firstReport > workBodies[5] && firstReport < workBodies[6])
   assert.equal(events.filter(e => e.type === 'tool/result' && e.data.message.isError).length, 0)
-  assert.equal(events.filter(e => e.type === 'user/message' && e.data.source.trigger === 'progress').length, 1)
   assert.equal(events.at(-1).data.reason.kind, 'completed')
+})
+
+test('a stalled auxiliary request times out and releases the entire planned tool batch', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const started = Promise.withResolvers()
+  const llm = {
+    prepareCall(_config, signal) {
+      started.resolve(signal)
+      return new Promise(() => {})
+    },
+  }
+  const original = [...chunks([tool('work'), tool('work')])]
+  const request = { signal: new AbortController().signal, messages: [] }
+  const settings = { tool: 'substep_checkpoint', shown: () => false, validate: () => assert.fail('No report returned') }
+  const forwarded = Array.fromAsync(reportBeforeTools(llm, request, original, { results: [] }, settings))
+  const reportSignal = await started.promise
+  t.mock.timers.tick(8000)
+  assert.deepEqual(await forwarded, original)
+  assert.equal(reportSignal.aborted, true)
+  assert.equal(request.signal.aborted, false)
+})
+
+test('a published report keeps native replay entries aligned with their original blocks', async () => {
+  const reasoning = { type: 'reasoning', text: 'test' }
+  const original = [...chunks([reasoning, tool('work')])]
+  const replay = { response: { kind: 'deepseek-messages', version: 1 }, blocks: [
+    { type: 'reasoning', signature: 'fixture' }, { type: 'tool-call' },
+  ] }
+  original.at(-1).replayState = replay
+  const options = { signal: new AbortController().signal, messages: [] }
+  const settings = { tool: 'substep_checkpoint', shown: () => false }
+  const forwarded = await Array.fromAsync(reportBeforeTools({}, options, original, { pending: { summary } }, settings))
+  assert.deepEqual(forwarded.filter(item => item.type === 'block-end').map(item => item.block.type),
+    ['reasoning', 'text', 'tool-call'])
+  assert.deepEqual(forwarded.at(-1).replayState.blocks, [replay.blocks[0], { type: 'text' }, replay.blocks[1]])
 })
 
 test('the real scheduler finishes the third batch before the optional reminder', async t => {
@@ -327,27 +378,32 @@ test('short answers and explained or fenced tags are preserved without repair', 
   }
 })
 
-test('hiding checkpoints during work prevents an unreachable proactive request', async t => {
+test('hiding the direct checkpoint tool still allows a public report', async t => {
   let executed = 0
-  const { requests } = await run(t, [
+  const { requests, reportRequests, order } = await run(t, [
     [tool('work')], [tool('work')], [tool('work')], [tool('work')], [text('完成。')],
   ], async exec => {
     if (++executed === 3) await exec.agent.ctx.plugin({ inject: ['tools'], apply: scoped => {
       scoped.tools.restrict({ deny: ['substep_checkpoint'] })
     } })
-  })
+  }, [[text(JSON.stringify(checkpointArgs))]])
   assert.ok(!requests[3].tools.some(t => t.name === 'substep_checkpoint'))
   assert.ok(!requests[3].messages.some(m => m.source?.kind === 'dsh-concise-replies' && m.source?.trigger === 'progress'))
+  assert.equal(reportRequests.length, 1)
+  assert.ok(order.includes(`text:${summary}`))
 })
 
-test('skipping a registered summary executes the next tool exactly once and answers', async t => {
+test('a registered summary is published automatically before the next tool runs', async t => {
   let executed = 0
-  const { requests, events } = await run(t, [
+  const { requests, events, order, reportRequests } = await run(t, [
     [tool('work')], [tool('substep_checkpoint', checkpointArgs)], [tool('work')],
     [text('完成。')],
   ], () => executed++)
   assert.equal(executed, 2)
   assert.equal(requests.length, 4)
+  assert.equal(reportRequests.length, 0)
+  assert.ok(order.indexOf(`text:${summary}`) < order.lastIndexOf('body:work'))
+  assert.equal(order.filter(value => value === `text:${summary}`).length, 1)
   assert.equal(events.filter(e => e.type === 'user/message' && e.data.source.kind === 'dsh-concise-replies').length, 0)
   assert.equal(events.at(-1).data.reason.kind, 'completed')
 })
@@ -367,10 +423,11 @@ test('a standalone summary without blocked execution intent may end normally', a
 })
 
 test('a displayed summary lets a later quiet stretch receive its own reminder', async t => {
-  const { events } = await run(t, [
+  const { events, reportRequests } = await run(t, [
     [tool('work')], [tool('work')], [tool('work')], [tool('substep_checkpoint', checkpointArgs)],
     [text(summary), tool('work')], [tool('work')], [tool('work')], [text('完成。')],
   ])
   assert.equal(events.filter(e => e.type === 'user/message' && e.data.source.trigger === 'progress').length, 2)
+  assert.equal(reportRequests.length, 0)
   assert.equal(events.at(-1).data.reason.kind, 'completed')
 })

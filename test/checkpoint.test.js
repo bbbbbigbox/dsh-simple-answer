@@ -181,7 +181,7 @@ test('unrecorded evidence and empty or multiline fields cannot create a checkpoi
   }
 })
 
-test('ordinary work skips an unpublished checkpoint', async t => {
+test('ordinary work closes an unpublished checkpoint and begins the next count', async t => {
   const { ctx } = await runtime(t)
   let executed = 0
   registerWork(ctx, async () => { executed++; return 'read: 42' })
@@ -192,7 +192,7 @@ test('ordinary work skips an unpublished checkpoint', async t => {
   assert.equal((await f.call('work')).isError, false)
   assert.equal(executed, 2)
   assert.equal(checkpointState(ctx, f).pending, null)
-  assert.equal(checkpointState(ctx, f).reminderSent, true)
+  assert.equal(checkpointState(ctx, f).silentSteps.length, 1)
 })
 
 test('ordinary LF and CRLF line breaks satisfy an already displayed summary', async t => {
@@ -316,7 +316,7 @@ test('a rewritten checkpoint error leaves ordinary work available', async t => {
   const skipped = await f.call('substep_checkpoint', { ...checkpointArgs, evidence: [] })
   assert.equal(skipped.isError, true)
   assert.equal(skipped.content[0].text, '错误显示经过包装。')
-  assert.equal(checkpointState(ctx, f).reminderSent, true)
+  assert.equal(checkpointState(ctx, f).silentSteps.length, 0)
   assert.equal((await f.call('work')).isError, false)
   assert.equal(f.canceled.length, 0)
 })
