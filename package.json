@@ -1,21 +1,32 @@
 {
   "name": "dsh-simple-answer",
-  "version": "0.2.9",
-  "description": "Concise replies and grounded substep checkpoints for DeepSeek Harness",
+  "version": "0.3.0",
+  "description": "Concise replies, progress updates, empty-answer recovery and automatic folding after mid-turn input in DeepSeek Harness",
   "type": "module",
   "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json",
+    "./*": "./*"
+  },
   "repository": {
     "type": "git",
     "url": "https://github.com/bbbbbigbox/dsh-simple-answer.git"
   },
   "files": [
     "index.js",
+    "client.js",
     "checkpoint.js",
     "progress-report.js",
     "cordis.patch.yml",
     "README.md"
   ],
   "dsh": {
+    "client": {
+      "platform": "web",
+      "inject": ["@deepseek-ai/dsh-client-ui-chat"]
+    },
     "engines": {
       "dsh": ">=0.2.1-rc.3"
     },
